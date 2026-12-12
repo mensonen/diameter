@@ -339,8 +339,8 @@ class Node:
         self.interrupt_write = wp
         # events currently registered per peer socket; connection thread only
         self._peer_events: dict[socket.socket | sctp.sctpsocket, int] = {}
-        # the selector will be registered on the node's thread start, so that
-        # it is owned only by the current thread
+        # the TCP and SCTP sockets will be registered on the node's thread
+        # start, so that it is owned only by the current thread
         self._selector = selector()
         self._selector.register(
             self.interrupt_read, EVENT_READ, _SELECTOR_INTERRUPT)
@@ -649,7 +649,7 @@ class Node:
             return self._generate_connection_id(cur_iteration + 1)
         return new_id
 
-    def _sync_selector(self):
+    def _update_selector(self):
         """Bring selector registrations in line with current peer sockets.
 
         Called only from the connection thread, before each `select()`, so
@@ -705,12 +705,24 @@ class Node:
             pass
 
     def _handle_connections(self, _thread: StoppableThread):
+        """Method run as target for `_connection_thread`."""
         try:
             self._handle_connections_loop(_thread)
         finally:
             self._selector.close()
 
     def _handle_connections_loop(self, _thread: StoppableThread):
+        """Busy loop for `_connection_thread`.
+
+        Runs forever, until `Node.stop()` is called, or until an uncaught
+        exception results in a runtime error. Updates the socket selector
+        registrations and waits for sockets to become readable or writable, or
+        until an interruption is raised by one of the peers, or until wakeup
+        interval is reached.
+
+        At every loop wakeup checks for connection timers and reconnects every
+        peer that has disconnected.
+        """
         while True:
             if self.peers_logging:
                 self.stats_logger.log_peers()
@@ -727,7 +739,7 @@ class Node:
                     conn.close(signal_node=False)
                 return
 
-            self._sync_selector()
+            self._update_selector()
             events = self._selector.select(self.wakeup_interval)
 
             # read first, then write
@@ -754,7 +766,7 @@ class Node:
             self._on_peer_read(key.fileobj, key.data)
 
     def _on_interrupt(self):
-        """Handle peer interrupting."""
+        """Handle a peer interrupting socket selector."""
         conn_id = os.read(self.interrupt_read, 6).hex()
         conn = self.connections.get(conn_id)
         if conn:
@@ -772,10 +784,11 @@ class Node:
 
             elif (conn.state != PEER_CONNECTING and
                   len(conn.write_buffer) > 0):
-                # new bytes queued; write directly instead of waiting for
-                # write readiness. Write interest is only requested by
-                # `_sync_selector` if this send leaves unsent bytes in the
-                # buffer. Marginal performance gains.
+                # new bytes queued by a peer; write directly into the relevant
+                # socket, instead of waiting for write readiness. Write
+                # interest is only requested by `_sync_selector` if this
+                # send leaves unsent bytes in the buffer. Marginal performance
+                # gains when handling multiple simultaneous peer connections.
                 conn_socket = self.peer_sockets.get(conn.ident)
                 if conn_socket:
                     self._on_writable(conn_socket, conn)
@@ -808,7 +821,7 @@ class Node:
 
     def _on_peer_read(self, rsock: socket.socket | sctp.sctpsocket,
                       conn: PeerConnection):
-        """Receive data."""
+        """Receive data and buffer."""
         if self._is_gone(conn, rsock):
             self.connection_logger.debug(
                 f"{conn} ready for reading but socket has been closed, "
@@ -847,7 +860,7 @@ class Node:
 
     def _on_writable(self, wsock: socket.socket | sctp.sctpsocket,
                      conn: PeerConnection):
-        """Write data."""
+        """Write data to outgoing buffer."""
         if self._is_gone(conn, wsock):
             self.connection_logger.warning(
                 f"socket {conn.socket_fileno} ready for writing but the "
@@ -912,6 +925,7 @@ class Node:
                     conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
 
     def _receive_message(self, conn: PeerConnection, msg: _AnyMessageType):
+        """Message handler callback."""
         if hasattr(msg, "origin_host"):
             # Record who originally sent a request, as this information is lost
             # by the time an answer will go out
