@@ -77,13 +77,9 @@ class Avp:
         """AVP flags. These should not be set manually, refer to `is_mandatory`,
         `is_private` and `vendor_id`. The flags are updated automatically as 
         these properties are changed."""
-        self.payload: bytes = payload
-        """The actual AVP payload as encoded bytes. This should not be set 
-        directly; the `value` property should be changed instead, which will 
-        automatically encode the payload correctly based on the type of the 
-        AVP."""
         self.name: str = "Unknown"
         """The name of the AVP, e.g. "Session-Id". Not unique in any way."""
+        self.payload = payload
 
         # Do this through the property setter as it sets also the correct flags
         self.vendor_id = vendor_id
@@ -103,6 +99,24 @@ class Avp:
         return (f"{self.name} <Code: 0x{self.code:02x}, Flags: "
                 f"0x{self.flags:02x} ({''.join(self._flags())}), "
                 f"Length: {self.length}{vnd_val}{fmt_val}>")
+
+    @property
+    def payload(self) -> bytes:
+        """The actual AVP payload as encoded bytes. This should not be set
+        directly; the `value` property should be changed instead, which will
+        automatically encode the payload correctly based on the type of the
+        AVP.
+
+        AVPs decoded from network data hold their payload as a view into the
+        received buffer, which is converted to bytes only when first read.
+        """
+        if isinstance(self._payload, memoryview):
+            self._payload = self._payload.tobytes()
+        return self._payload
+
+    @payload.setter
+    def payload(self, new_payload: bytes | memoryview):
+        self._payload = new_payload
 
     def _flags(self) -> list[str]:
         checked = {"V": self.is_vendor, "M": self.is_mandatory,
@@ -201,10 +215,6 @@ class Avp:
             avp_vendor_id = unpacker.unpack_uint()
             avp_length -= 4
 
-        avp_payload = b""
-        if avp_length > 0:
-            avp_payload = unpacker.unpack_fopaque(avp_length)
-
         avp_info = get_avp_dictionary_entry(avp_code, avp_vendor_id)
         if avp_info is not None:
             avp_type: Type[Avp] = avp_info["type"]
@@ -212,6 +222,15 @@ class Avp:
         else:
             avp_type: Type[Avp] = Avp
             avp_name = None
+
+        avp_payload = b""
+        if avp_length > 0:
+            if issubclass(avp_type, AvpGrouped):
+                # a view instead of a copy, so that nested groups are not
+                # copied at every level
+                avp_payload = unpacker.unpack_fopaque_view(avp_length)
+            else:
+                avp_payload = unpacker.unpack_fopaque(avp_length)
 
         avp = avp_type(avp_code, avp_vendor_id, avp_payload, avp_flags)
         if avp_name:
@@ -318,9 +337,9 @@ class Avp:
         hdr_length = 8
         if self.vendor_id:
             hdr_length += 4
-        if not self.payload:
+        if not self._payload:
             return hdr_length
-        return hdr_length + len(self.payload)
+        return hdr_length + len(self._payload)
 
     @property
     def value(self) -> Any:
@@ -500,7 +519,9 @@ class AvpGrouped(Avp):
 
         """
         if not hasattr(self, "_avps"):
-            unpacker = Unpacker(self.payload)
+            # decode from the payload view without converting it to bytes, so
+            # that nested groups are not copied at every level
+            unpacker = Unpacker(self._payload)
             avps = []
 
             while not unpacker.is_done():
