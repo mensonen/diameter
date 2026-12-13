@@ -583,6 +583,15 @@ class PeerConnection:
                     self.logger.debug(
                         f"expecting a message with command code "
                         f"{msg_header.command_code}, length {msg_header.length}")
+
+                    if msg_header.length < 20 or msg_header.length % 4 != 0:
+                        self.logger.error(
+                            f"received a message header with an invalid "
+                            f"header length {msg_header.length}, treating "
+                            f"stream as unframed, closing connection")
+                        self.close()
+                        return
+
                     if len(self._read_buffer) < msg_header.length:
                         self.logger.debug(
                             f"message incomplete (received "
