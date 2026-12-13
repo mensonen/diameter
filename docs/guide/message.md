@@ -184,7 +184,7 @@ originating peer.
 
 This behaviour may be unwanted, if working with peers that deliberately send 
 messages that lack mandatory AVPs. The validation can be turned off by setting
-[`Node.validate_received_request_avps`][diameter.node.Node.validate_received_request_avps] 
+[`Node.validate_received_request_avps`][diameter.node.node.Node.validate_received_request_avps] 
 to `False`. 
 
 This is the only scenario where AVP presence is validated.

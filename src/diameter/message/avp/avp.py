@@ -43,8 +43,8 @@ class Avp:
         >>> str(service_context_id)
         Service-Context-Id <Code: 0x1cd, Flags: 0x40 (-M-), Length: 22, Val: 32251@3gpp.org>
 
-    See [Avp.from_bytes][diameter.message.avp.Avp.from_bytes] and
-    [Avp.from_unpacker][diameter.message.avp.Avp.from_unpacker] for more
+    See [Avp.from_bytes][diameter.message.avp.avp.Avp.from_bytes] and
+    [Avp.from_unpacker][diameter.message.avp.avp.Avp.from_unpacker] for more
     details.
 
     AVPs have a human-readable `str` output:
@@ -753,7 +753,7 @@ AvpEnumerated = AvpInteger32
 """An AVP type that implements the "Enumerated". type.
 
 As enumeration is a list of valid integer values, is an alias for 
-[AvpInteger32][diameter.message.avp.AvpInteger32]
+[AvpInteger32][diameter.message.avp.avp.AvpInteger32]
 """
 
 _AnyAvpType = TypeVar("_AnyAvpType", bound=Avp)

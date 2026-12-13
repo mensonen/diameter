@@ -43,7 +43,7 @@ my_app.wait_for_ready()
 answer = my_app.send_request(msg, timeout=10)
 ```
 
-The [`add_application`][diameter.node.Node.add_application] call configures 
+The [`add_application`][diameter.node.node.Node.add_application] call configures 
 also the peers that the application will use. More than one application of 
 same type can be added at the same time, as long as they use different peers.
 

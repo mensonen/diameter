@@ -21,7 +21,7 @@ flowing in both directions.
 
 ### Basic client usage
 
-A basic node that acts as a client is constructed with [`Node`][diameter.node.Node].
+A basic node that acts as a client is constructed with [`Node`][diameter.node.node.Node].
 
 ```python
 from diameter.node import Node
@@ -83,8 +83,8 @@ A [utility function][diameter.node.parse_diameter_uri] exists for parsing the
 "DiameterURI" syntax.
 
 After one or more peers have been configured, the node must be started with 
-[`start`][diameter.node.Node.start] and stopped with 
-[`stop`][diameter.node.Node.stop]. When started, the node will establish an 
+[`start`][diameter.node.node.Node.start] and stopped with 
+[`stop`][diameter.node.node.Node.stop]. When started, the node will establish an 
 outgoing connection with every configured peer and performs a CER/CEA message 
 exchange. When asked to stop, the node sends a DPR (Disconnect-Peer-Request) 
 towards every connected peer and ends its operations as soon as a 
@@ -309,7 +309,7 @@ one instance of `Peer` for each connection that it either makes, receives, will
 connect to, or will accept a connection from.
 
 An instance of a peer is returned every time 
-[`Node.add_peer`][diameter.node.Node.add_peer] is called:
+[`Node.add_peer`][diameter.node.node.Node.add_peer] is called:
 
 ```python
 from diameter.node import Node
@@ -424,7 +424,7 @@ after creation:
 
     Note that when working with [applications](application.md), the end-to-end 
     identifier will be set automatically for every outgoing request, when 
-    [`Node.route_request`][diameter.node.Node.route_request] is used.
+    [`Node.route_request`][diameter.node.node.Node.route_request] is used.
 
 `state`
 :   The current connection state. One of the `"PEER_*"` constants within 
