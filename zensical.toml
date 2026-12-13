@@ -77,8 +77,6 @@ nav = [
 ]
 
 [project.theme]
-# name = "material"
-# keep the Material for MkDocs look; zensical defaults to "modern"
 variant = "modern"
 custom_dir = "overrides"
 logo = "logo.png"
