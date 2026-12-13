@@ -428,6 +428,7 @@ class Node:
 
         peer = self._find_connection_peer(conn)
         if peer and not peer.connection:
+            conn.max_message_size = peer.max_message_size
             peer.connection = conn
             peer.disconnect_reason = None
             peer.last_connect = int(time.time())
@@ -441,6 +442,7 @@ class Node:
                 f"{conn.ip}:{conn.port}")
 
         conn.message_handler = self._receive_message
+        conn.error_message_handler = self._receive_error_message
 
         return conn.ident
 
@@ -451,6 +453,7 @@ class Node:
             return
         peer = self.peers[conn.host_identity]
         peer.disconnect_reason = None
+        conn.max_message_size = peer.max_message_size
         if not peer.connection:
             peer.connection = conn
         if conn.ident in self._half_ready_connections:
@@ -999,6 +1002,44 @@ class Node:
             err.error_message = "Message handling error"
             self.send_message(conn, err)
 
+    def _receive_error_message(self, conn: PeerConnection, msg: _AnyMessageType,
+                               result_code: int, error_message: str):
+        """Message handler callback for faulty mesages.
+
+        Called by a `PeerConnection` instance, when receiving messages that
+        cannot be parsed, or be allowed to be parsed. The given `msg` instance
+        is likely to be just an empty message.
+
+        Faulty requests are answered with `result_code`. Faulty answers are
+        never answered, instead the application waiting for the answer is
+        released with an error.
+        """
+        if not msg.header.is_request:
+
+            message_id = (f"{msg.header.hop_by_hop_identifier}:"
+                          f"{msg.header.end_to_end_identifier}")
+            app = self._app_waiting_answer.pop(message_id, None)
+            if app is None or app not in self.applications:
+                self.logger.warning(
+                    f"{conn} discarded answer "
+                    f"{hex(msg.header.hop_by_hop_identifier)} had no "
+                    f"application waiting for it")
+                return
+
+            app.receive_answer_error(
+                msg, AnswerDiscarded(result_code, error_message))
+            return
+
+        peer = self._find_connection_peer(conn)
+        if peer:
+            peer.statistics.add_received_req()
+
+        err = self._generate_answer(conn, msg)
+        err.result_code = result_code
+        err.error_message = error_message
+        self.send_message(conn, err)
+        return
+
     def _receive_app_request(self, conn: PeerConnection, message: _AnyMessageType):
         """Forward a received request message to an application.
 
@@ -1263,7 +1304,8 @@ class Node:
     def add_peer(self, peer_uri: str, realm_name: str = None,
                  ip_addresses: list[str] = None,
                  is_persistent: bool = False,
-                 is_default: bool = False) -> Peer:
+                 is_default: bool = False,
+                 max_message_size: int = 262144) -> Peer:
         """Add a known peer.
 
         The node will only connect to known connections and (optionally) accept
@@ -1289,6 +1331,13 @@ class Node:
                 as default will result in peer selection via the
                 [`peer_route_select_func`][diameter.node.node.Node.peer_route_select_func]
                 callback between the peers.
+            max_message_size: The maximum size of a diameter message accepted
+                by the peer. Applies to both requests and answers. Requests that
+                exceed this size are automatically replied with a
+                DIAMETER_INVALID_MESSAGE_LENGTH (5015) answer, while received
+                answers exceeding the size raise an
+                [`AnswerDiscarded`][diameter.node.application.AnswerDiscarded]
+                exception in the waiting application.
 
         Returns:
             An instance of the peer. The returned instance is the actual peer
@@ -1312,7 +1361,8 @@ class Node:
             transport=transport,
             port=uri.port,
             ip_addresses=ip_addresses or [],
-            persistent=is_persistent)
+            persistent=is_persistent,
+            max_message_size=max_message_size)
         self.peers[uri.fqdn] = peer
         if is_default:
             self._peer_routes.setdefault(peer.realm_name, {})
@@ -1875,4 +1925,4 @@ class Node:
             app.stop()
 
 
-from .application import Application
+from .application import AnswerDiscarded, Application

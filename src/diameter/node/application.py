@@ -106,6 +106,10 @@ class Application:
         return answer_msg
 
     def receive_answer(self, message: Message):
+        """Receive an answer from the node.
+
+        Releases a request that is waiting for an answer.
+        """
         if message.header.hop_by_hop_identifier in self._answer_waiting:
             waiting = self._answer_waiting[message.header.hop_by_hop_identifier]
             waiting.answer = message
@@ -116,6 +120,23 @@ class Application:
                 f"{hex(message.header.hop_by_hop_identifier)} with nobody "
                 f"expecting it")
             self.handle_answer(message)
+
+    def receive_answer_error(self, message: Message, error: ApplicationError):
+        """Release a request waiting for an answer that the node discarded.
+
+        Args:
+            message: The discarded answer, containing only its header
+            error: The error to raise in the waiting `send_request` call
+        """
+        waiting = self._answer_waiting.get(message.header.hop_by_hop_identifier)
+        if waiting:
+            waiting.error = error
+            waiting.event.set()
+        else:
+            logger.debug(
+                f"{self} discarded answer "
+                f"{hex(message.header.hop_by_hop_identifier)} with nobody "
+                f"expecting it: {error}")
 
     def receive_request(self, message: Message):
         self.handle_request(message)
@@ -197,6 +218,12 @@ class Application:
                 seconds, otherwise `None`. If the sent message was not a
                 request, returns `None` immediately without waiting.
 
+        Raises:
+            AnswerDiscarded: If an answer was received, but the node had to
+                discard it before parsing it, e.g. because it exceeded the
+                peer's maximum allowed message size, or because the contents
+                were deemed malformed.
+
         """
         if not message.header.end_to_end_identifier:
             message.header.end_to_end_identifier = self.node.end_to_end_seq.next_sequence()
@@ -211,6 +238,9 @@ class Application:
         try:
             if waiting.event.wait(timeout) is not True:
                 raise TimeoutError("Timed out waiting for answer")
+
+            if waiting.error is not None:
+                raise waiting.error
 
             if waiting.answer is None:
                 raise EmptyAnswer("Response is None")
@@ -459,10 +489,19 @@ class RequestTimeout(ApplicationError):
     pass
 
 
+class AnswerDiscarded(ApplicationError):
+    """An error received when an answer arrived, but was discarded."""
+    def __init__(self, result_code: int, error_message: str):
+        super().__init__(f"{error_message} (result code {result_code})")
+        self.result_code: int = result_code
+        """The result code that describes why the answer was discarded."""
+
+
 class WaitingMessage:
     def __init__(self):
         self.event: threading.Event = threading.Event()
         self.answer: Message | None = None
+        self.error: ApplicationError | None = None
 
 
 from .node import Node
