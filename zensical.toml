@@ -2,6 +2,7 @@
 site_name = "Python Diameter"
 site_url = "https://python-diameter.org/docs/"
 watch = ["src"]
+extra_css = ["extra.css"]
 nav = [
   { "Home" = "/" },
   { "About" = [
@@ -26,11 +27,17 @@ nav = [
     { "Idling server and client" = "examples/idle_server_client.md" },
   ] },
   { "API Reference" = [
-    { "AVP" = [
-      "api/avp/index.md",
+    { "Messages" = [
+      { "AVP" = "api/avp/index.md" },
       { "Grouped AVPs" = "api/avp/grouped.md" },
+      { "Message" = "api/message.md" },
     ] },
-    { "Message" = "api/message.md" },
+    { "Connectivity" = [
+      { "Node" = "api/node.md" },
+      { "Peer" = "api/peer.md" },
+      { "Application" = "api/application.md" },
+      { "Node utilities" = "api/utilities.md" },
+    ] },
     { "Commands" = [
       { "AA" = "api/commands/aa.md" },
       { "AA Mobile Node" = "api/commands/aa_mobile_node.md" },
@@ -68,11 +75,7 @@ nav = [
       { "User Authorization" = "api/commands/user_authorization.md" },
       { "User Data" = "api/commands/user_data.md" },
       { "Other" = "api/commands/other_commands.md" },
-    ] },
-    { "Node" = "api/node.md" },
-    { "Peer" = "api/peer.md" },
-    { "Application" = "api/application.md" },
-    { "Node utilities" = "api/utilities.md" },
+    ] }
   ] },
 ]
 
@@ -83,9 +86,9 @@ logo = "logo.png"
 favicon = "favicon-64x64.png"
 features = [
   "navigation.sections",
-  "navigation.indexes",
   "navigation.tabs",
   "navigation.tabs.sticky",
+  "navigation.instant",
   "toc.integrate",
 ]
 
