@@ -6,11 +6,12 @@ import json
 import logging
 import math
 import os
-import select
 import socket
 import struct
 import threading
 import time
+from selectors import (DefaultSelector, EVENT_READ, EVENT_WRITE,
+                       SelectorKey)
 
 try:
     import sctp
@@ -31,6 +32,11 @@ from .peer import *
 
 SOFT_SOCKET_FAILURES = (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS,
                         errno.ENOSR, errno.EINTR)
+
+# selector key data markers for sockets that are not peer connections
+_SELECTOR_INTERRUPT = "interrupt"
+_SELECTOR_TCP_LISTENER = "tcp_listener"
+_SELECTOR_SCTP_LISTENER = "sctp_listener"
 
 state_names = {
     PEER_CONNECTING: "CONNECTING", PEER_CONNECTED: "CONNECTED",
@@ -187,7 +193,7 @@ class Node:
     Outgoing requests are routed based on realm and peer routing tables; if
     a request does not contain the Destination-Host AVP, the request is
     forwarded to a peer that has a matching realm and application ID set. If
-    multiple peers are available, a callback function is used to select the 
+    multiple peers are available, a callback function is used to select the
     peer for routing, defaulting to rudimentary load balancing based on least
     used connections. Answers are routed back to the peer that they
     originated from, or dropped if the peer has gone away.
@@ -196,7 +202,8 @@ class Node:
     def __init__(self, origin_host: str, realm_name: str,
                  ip_addresses: list[str] = None,
                  tcp_port: int = None, sctp_port: int = None,
-                 vendor_ids: list[int] = None):
+                 vendor_ids: list[int] = None,
+                 selector: type[DefaultSelector] = DefaultSelector):
         """Create a new diameter node.
 
         Args:
@@ -213,6 +220,10 @@ class Node:
             vendor_ids: List of supported vendor IDs. If not set, will default
                 to all known vendor IDs. The list of vendor IDs is only used
                 in advertising the node's capabilities in  CER/CEA
+            selector: A selector implementation to use. If not specified,
+                defaults to `selectors.DefaultSelector`. If a different
+                selector is to be used, it must implement
+                `selectors.BaseSelector`.
 
         """
         self._busy_lock = threading.Lock()
@@ -326,6 +337,13 @@ class Node:
         rp, wp = os.pipe()
         self.interrupt_read = rp
         self.interrupt_write = wp
+        # events currently registered per peer socket; connection thread only
+        self._peer_events: dict[socket.socket | sctp.sctpsocket, int] = {}
+        # the TCP and SCTP sockets will be registered on the node's thread
+        # start, so that it is owned only by the current thread
+        self._selector = selector()
+        self._selector.register(
+            self.interrupt_read, EVENT_READ, _SELECTOR_INTERRUPT)
         self.logger = logging.getLogger("diameter.node")
         self.connection_logger = logging.getLogger("diameter.connection")
         self.stats_logger: StatsLogAdapter = StatsLogAdapter(
@@ -631,7 +649,80 @@ class Node:
             return self._generate_connection_id(cur_iteration + 1)
         return new_id
 
+    def _update_selector(self):
+        """Bring selector registrations in line with current peer sockets.
+
+        Called only from the connection thread, before each `select()`, so
+        that the current thread is the sole owner of peer socket registrations.
+
+        Registers new peer sockets, unregisters sockets of connections that
+        are gone or closed, and requests write readiness only for sockets
+        that are connecting or have bytes waiting to be sent.
+        """
+        wanted: dict[socket.socket | sctp.sctpsocket,
+                     tuple[int, PeerConnection]] = {}
+        for conn_id, conn_socket in list(self.peer_sockets.items()):
+            conn = self.connections.get(conn_id)
+            if (not conn or conn.state == PEER_CLOSED or
+                    conn_socket.fileno() == -1):
+                continue
+            events = EVENT_READ
+            # peer is either waiting for the initial socket to become ready,
+            # or wants to send something
+            if conn.state == PEER_CONNECTING or len(conn.write_buffer) > 0:
+                events |= EVENT_WRITE
+            wanted[conn_socket] = (events, conn)
+
+        registered = self._peer_events
+
+        # unregister stale sockets first, so that a closed socket's file
+        # descriptor can be reused by a new socket registered below
+        for conn_socket in [s for s in registered if s not in wanted]:
+            del registered[conn_socket]
+            self._forget_socket(conn_socket)
+
+        for conn_socket, (events, conn) in wanted.items():
+            current = registered.get(conn_socket)
+            if current == events:
+                continue
+            try:
+                if current is None:
+                    self._selector.register(conn_socket, events, conn)
+                else:
+                    self._selector.modify(conn_socket, events, conn)
+                registered[conn_socket] = events
+            except (KeyError, ValueError, OSError) as e:
+                # socket was closed by another thread in the meantime; the
+                # next sync will drop it
+                self.connection_logger.debug(
+                    f"{conn} could not update socket selector: {e}")
+
+    def _forget_socket(self, sock: socket.socket | sctp.sctpsocket | int):
+        """Stop observing a socket, ignoring sockets that are not observed."""
+        try:
+            self._selector.unregister(sock)
+        except (KeyError, ValueError):
+            pass
+
     def _handle_connections(self, _thread: StoppableThread):
+        """Method run as target for `_connection_thread`."""
+        try:
+            self._handle_connections_loop(_thread)
+        finally:
+            self._selector.close()
+
+    def _handle_connections_loop(self, _thread: StoppableThread):
+        """Busy loop for `_connection_thread`.
+
+        Runs forever, until `Node.stop()` is called, or until an uncaught
+        exception results in a runtime error. Updates the socket selector
+        registrations and waits for sockets to become readable or writable, or
+        until an interruption is raised by one of the peers, or until wakeup
+        interval is reached.
+
+        At every loop wakeup checks for connection timers and reconnects every
+        peer that has disconnected.
+        """
         while True:
             if self.peers_logging:
                 self.stats_logger.log_peers()
@@ -648,185 +739,193 @@ class Node:
                     conn.close(signal_node=False)
                 return
 
-            r_list = [self.interrupt_read]
-            w_list = []
-            if self.tcp_sockets:
-                r_list += self.tcp_sockets
-            if self.sctp_sockets:
-                r_list += self.sctp_sockets
-            for conn_id, conn_socket in self.peer_sockets.items():
-                conn = self.connections.get(conn_id)
-                if not conn:
-                    continue
-                if conn.state != PEER_CLOSED:
-                    r_list.append(conn_socket)
-                # peer is either waiting for the initial socket to become ready,
-                # or wants to send something
-                if (conn.state == PEER_CONNECTING or
-                        (conn.state != PEER_CLOSED and len(conn.write_buffer) > 0)):
-                    w_list.append(conn_socket)
+            self._update_selector()
+            events = self._selector.select(self.wakeup_interval)
 
-            ready_r, ready_w, _ = select.select(
-                r_list, w_list, [], self.wakeup_interval)
-
-            for rsock in ready_r:
-                if rsock == self.interrupt_read:
-                    conn_id = os.read(self.interrupt_read, 6).hex()
-                    conn = self.connections.get(conn_id)
-                    if conn:
-                        self.connection_logger.debug(f"{conn} wants attention")
-                        if conn.state == PEER_CLOSED:
-                            self.close_connection_socket(
-                                conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
-                        elif len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
-                            self.connection_logger.debug(
-                                f"{conn} in CLOSING state and no more bytes to "
-                                f"send, closing socket")
-                            self.close_connection_socket(
-                                conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
-                    else:
-                        self.connection_logger.debug(
-                            f"interrupt from peer connection {conn_id}, "
-                            f"which has already gone away")
-                    continue
-
-                if rsock in self.tcp_sockets:
-                    self.connection_logger.debug(
-                        "received a TCP connection attempt")
-                    clientsocket, (ip, port) = rsock.accept()
-                    clientsocket.setblocking(False)
-                    self.connection_logger.debug(
-                        f"new client TCP connection from {ip}:{port}")
-
-                    conn = PeerConnection(ip, port, PEER_RECV,
-                                          interrupt_fileno=self.interrupt_write)
-                    conn.state = PEER_CONNECTED
-                    self._add_peer_connection(conn, clientsocket,
-                                              PEER_TRANSPORT_TCP)
-                    continue
-
-                if rsock in self.sctp_sockets:
-                    self.connection_logger.debug(
-                        "received an SCTP connection attempt")
-                    clientsocket, (ip, port) = rsock.accept()
-                    clientsocket.setblocking(False)
-                    self.connection_logger.debug(
-                        f"new client SCTP connection from {ip}:{port}")
-
-                    conn = PeerConnection(ip, port, PEER_RECV,
-                                          interrupt_fileno=self.interrupt_write)
-                    conn.state = PEER_CONNECTED
-                    self._add_peer_connection(conn, clientsocket,
-                                              PEER_TRANSPORT_SCTP)
-                    continue
-
-                conn = self.socket_peers.get(rsock.fileno())
-                if not conn:
-                    self.connection_logger.warning(
-                        f"socket {rsock.fileno()} ready for reading but no "
-                        f"peer connected, ignoring")
-                    continue
-
-                self.connection_logger.debug(f"{conn} ready to receive")
-
-                try:
-                    # most diameter messages fit well within this size
-                    data = rsock.recv(2048)
-                except socket.error as e:
-                    if e.args[0] in SOFT_SOCKET_FAILURES:
-                        self.connection_logger.debug(
-                            f"{conn} socket read soft fail: {e.args[1]}, "
-                            f"errno {e.args[0]}, trying again")
-                    else:
-                        self.connection_logger.warning(
-                            f"{conn} socket read fail: {e.args[1]}, errno "
-                            f"{e.args[0]}, disconnecting peer")
-                        self.close_connection_socket(
-                            conn, DISCONNECT_REASON_SOCKET_FAIL)
-                        conn.close(signal_node=False)
-                    continue
-
-                if len(data) == 0:
-                    self.connection_logger.warning(
-                        f"{conn} has gone away (read zero bytes), closing "
-                        f"socket and removing peer")
-                    self.close_connection_socket(
-                        conn, DISCONNECT_REASON_GONE_AWAY)
-                    conn.close(signal_node=False)
-                    continue
-
-                conn.add_in_bytes(data)
-
-            for wsock in ready_w:
-                conn = self.socket_peers.get(wsock.fileno())
-                if not conn:
-                    self.connection_logger.warning(
-                        f"socket {wsock.fileno()} ready for writing but the "
-                        f"peer has gone, ignoring")
-                    continue
-                if conn.state == PEER_CONNECTING:
-                    socket_error = wsock.getsockopt(
-                        socket.SOL_SOCKET, socket.SO_ERROR)
-                    if socket_error == 0:
-                        self._flag_peer_as_connected(conn)
-                        self.send_cer(conn)
-                    else:
-                        self.connection_logger.warning(
-                            f"{conn} connection socket has permanently failed "
-                            f"with error {socket_error}, removing connection")
-                        self.close_connection_socket(
-                            conn, DISCONNECT_REASON_FAILED_CONNECT)
-                        conn.close(signal_node=False)
-                        continue
-
-                if len(conn.write_buffer) == 0:
-                    if conn.state == PEER_CLOSING:
-                        self.connection_logger.debug(
-                            f"{conn} in CLOSING state nothing to write, "
-                            f"closing socket")
-                        self.close_connection_socket(
-                            conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
-                    continue
-
-                try:
-                    if conn.socket_proto == PEER_TRANSPORT_TCP:
-                        sent_bytes = wsock.send(conn.write_buffer)
-                    else:
-                        # rfc6733, 2.1.1: to avoid head-of-the-line blocking,
-                        # the recommended way is to set the unordered flag
-                        sent_bytes = wsock.sctp_send(
-                            conn.write_buffer, flags=sctp.MSG_UNORDERED)
-                except socket.error as e:
-                    if e.args[0] in SOFT_SOCKET_FAILURES:
-                        self.connection_logger.debug(
-                            f"{conn} socket write soft fail: {e.args[1]}, "
-                            f"errno {e.args[0]}, trying again")
-                    else:
-                        self.connection_logger.warning(
-                            f"{conn} socket write fail: {e.args[1]}, errno "
-                            f"{e.args[0]}, disconnecting peer")
-                        conn.close()
-                    continue
-
-                with conn.write_lock:
-                    conn.remove_out_bytes(sent_bytes)
-                    self.connection_logger.debug(
-                        f"{conn} sent {sent_bytes} bytes, "
-                        f"{len(conn.write_buffer)} bytes remain")
-
-                    if len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
-                        self.connection_logger.debug(
-                            f"{conn} in CLOSING state and no more bytes to "
-                            f"send, closing socket")
-                        self.close_connection_socket(
-                            conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+            # read first, then write
+            for key, mask in events:
+                if mask & EVENT_READ:
+                    self._on_readable(key)
+            for key, mask in events:
+                if mask & EVENT_WRITE:
+                    self._on_writable(key.fileobj, key.data)
 
             for conn in list(self.connections.values()):
                 self._check_timers(conn)
 
             self._reconnect_peers()
 
+    def _on_readable(self, key: SelectorKey):
+        if key.data == _SELECTOR_INTERRUPT:
+            self._on_interrupt()
+        elif key.data == _SELECTOR_TCP_LISTENER:
+            self._on_accept(key.fileobj, PEER_TRANSPORT_TCP)
+        elif key.data == _SELECTOR_SCTP_LISTENER:
+            self._on_accept(key.fileobj, PEER_TRANSPORT_SCTP)
+        else:
+            self._on_peer_read(key.fileobj, key.data)
+
+    def _on_interrupt(self):
+        """Handle a peer interrupting socket selector."""
+        conn_id = os.read(self.interrupt_read, 6).hex()
+        conn = self.connections.get(conn_id)
+        if conn:
+            self.connection_logger.debug(f"{conn} wants attention")
+            if conn.state == PEER_CLOSED:
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
+            elif len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
+                self.connection_logger.debug(
+                    f"{conn} in CLOSING state and no more bytes to "
+                    f"send, closing socket")
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
+            elif (conn.state != PEER_CONNECTING and
+                  len(conn.write_buffer) > 0):
+                # new bytes queued by a peer; write directly into the relevant
+                # socket, instead of waiting for write readiness. Write
+                # interest is only requested by `_sync_selector` if this
+                # send leaves unsent bytes in the buffer. Marginal performance
+                # gains when handling multiple simultaneous peer connections.
+                conn_socket = self.peer_sockets.get(conn.ident)
+                if conn_socket:
+                    self._on_writable(conn_socket, conn)
+        else:
+            self.connection_logger.debug(
+                f"interrupt from peer connection {conn_id}, "
+                f"which has already gone away")
+
+    def _on_accept(self, listen_socket: socket.socket | sctp.sctpsocket,
+                   proto: int):
+        """Handle incoming connection attempt."""
+        proto_name = "TCP" if proto == PEER_TRANSPORT_TCP else "SCTP"
+        self.connection_logger.debug(
+            f"received an {proto_name} connection attempt")
+        clientsocket, (ip, port) = listen_socket.accept()
+        clientsocket.setblocking(False)
+        self.connection_logger.debug(
+            f"new client {proto_name} connection from {ip}:{port}")
+
+        conn = PeerConnection(ip, port, PEER_RECV,
+                              interrupt_fileno=self.interrupt_write)
+        conn.state = PEER_CONNECTED
+        self._add_peer_connection(conn, clientsocket, proto)
+
+    def _is_gone(self, conn: PeerConnection,
+                 sock: socket.socket | sctp.sctpsocket) -> bool:
+        """Check if a connection was removed after `select()` returned."""
+        return (sock.fileno() == -1 or
+                self.peer_sockets.get(conn.ident) is not sock)
+
+    def _on_peer_read(self, rsock: socket.socket | sctp.sctpsocket,
+                      conn: PeerConnection):
+        """Receive data and buffer."""
+        if self._is_gone(conn, rsock):
+            self.connection_logger.debug(
+                f"{conn} ready for reading but socket has been closed, "
+                f"ignoring")
+            return
+
+        self.connection_logger.debug(f"{conn} ready to receive")
+
+        try:
+            # most diameter messages fit well within this size
+            data = rsock.recv(2048)
+        except socket.error as e:
+            if e.args[0] in SOFT_SOCKET_FAILURES:
+                self.connection_logger.debug(
+                    f"{conn} socket read soft fail: {e.args[1]}, "
+                    f"errno {e.args[0]}, trying again")
+            else:
+                self.connection_logger.warning(
+                    f"{conn} socket read fail: {e.args[1]}, errno "
+                    f"{e.args[0]}, disconnecting peer")
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_SOCKET_FAIL)
+                conn.close(signal_node=False)
+            return
+
+        if len(data) == 0:
+            self.connection_logger.warning(
+                f"{conn} has gone away (read zero bytes), closing "
+                f"socket and removing peer")
+            self.close_connection_socket(
+                conn, DISCONNECT_REASON_GONE_AWAY)
+            conn.close(signal_node=False)
+            return
+
+        conn.add_in_bytes(data)
+
+    def _on_writable(self, wsock: socket.socket | sctp.sctpsocket,
+                     conn: PeerConnection):
+        """Write data to outgoing buffer."""
+        if self._is_gone(conn, wsock):
+            self.connection_logger.warning(
+                f"socket {conn.socket_fileno} ready for writing but the "
+                f"peer has gone, ignoring")
+            return
+
+        if conn.state == PEER_CONNECTING:
+            socket_error = wsock.getsockopt(
+                socket.SOL_SOCKET, socket.SO_ERROR)
+            if socket_error == 0:
+                self._flag_peer_as_connected(conn)
+                self.send_cer(conn)
+            else:
+                self.connection_logger.warning(
+                    f"{conn} connection socket has permanently failed "
+                    f"with error {socket_error}, removing connection")
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_FAILED_CONNECT)
+                conn.close(signal_node=False)
+                return
+
+        if len(conn.write_buffer) == 0:
+            if conn.state == PEER_CLOSING:
+                self.connection_logger.debug(
+                    f"{conn} in CLOSING state nothing to write, "
+                    f"closing socket")
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+            return
+
+        try:
+            if conn.socket_proto == PEER_TRANSPORT_TCP:
+                sent_bytes = wsock.send(conn.write_buffer)
+            else:
+                # rfc6733, 2.1.1: to avoid head-of-the-line blocking,
+                # the recommended way is to set the unordered flag
+                sent_bytes = wsock.sctp_send(
+                    conn.write_buffer, flags=sctp.MSG_UNORDERED)
+        except socket.error as e:
+            if e.args[0] in SOFT_SOCKET_FAILURES:
+                self.connection_logger.debug(
+                    f"{conn} socket write soft fail: {e.args[1]}, "
+                    f"errno {e.args[0]}, trying again")
+            else:
+                self.connection_logger.warning(
+                    f"{conn} socket write fail: {e.args[1]}, errno "
+                    f"{e.args[0]}, disconnecting peer")
+                conn.close()
+            return
+
+        with conn.write_lock:
+            conn.remove_out_bytes(sent_bytes)
+            self.connection_logger.debug(
+                f"{conn} sent {sent_bytes} bytes, "
+                f"{len(conn.write_buffer)} bytes remain")
+
+            if len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
+                self.connection_logger.debug(
+                    f"{conn} in CLOSING state and no more bytes to "
+                    f"send, closing socket")
+                self.close_connection_socket(
+                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
     def _receive_message(self, conn: PeerConnection, msg: _AnyMessageType):
+        """Message handler callback."""
         if hasattr(msg, "origin_host"):
             # Record who originally sent a request, as this information is lost
             # by the time an answer will go out
@@ -1031,7 +1130,7 @@ class Node:
         if origin_host not in self._sent_answers:
             self._sent_answers[origin_host] = deque(
                 maxlen=self.retransmit_queue_size)
-        
+
         self._sent_answers[origin_host].append(message.header.end_to_end_identifier)
 
         del self._origin_waiting_answer[message_id]
@@ -1681,6 +1780,8 @@ class Node:
                 tcp_socket.listen(128)
                 tcp_socket.setblocking(False)
                 self.tcp_sockets.append(tcp_socket)
+                self._selector.register(
+                    tcp_socket, EVENT_READ, _SELECTOR_TCP_LISTENER)
 
         if self.ip_addresses and self.sctp_port:
             if sctp is None:
@@ -1693,6 +1794,8 @@ class Node:
             sctp_socket.listen(128)
             sctp_socket.setblocking(False)
             self.sctp_sockets.append(sctp_socket)
+            self._selector.register(
+                sctp_socket, EVENT_READ, _SELECTOR_SCTP_LISTENER)
 
         self._stat_collect_thread.start()
         self._connection_thread.start()
