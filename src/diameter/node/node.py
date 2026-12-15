@@ -835,7 +835,7 @@ class Node:
 
         try:
             # most diameter messages fit well within this size
-            data = rsock.recv(2048)
+            data = rsock.recv(65536)
         except socket.error as e:
             if e.args[0] in SOFT_SOCKET_FAILURES:
                 self.connection_logger.debug(
