@@ -24,6 +24,7 @@ from typing import TypeVar, Callable
 
 from ..message import constants
 from ..message.commands import *
+from ..message.avp import Avp
 from ..message.avp.grouped import FailedAvp
 from ._helpers import parse_diameter_uri, validate_message_avps
 from ._helpers import SequenceGenerator, SessionGenerator, StoppableThread
@@ -627,15 +628,44 @@ class Node:
                         app.is_ready.set()
                         break
 
-    def _generate_answer(self, conn: PeerConnection, msg: _AnyMessageType) -> _AnyAnswerType:
+    def _generate_answer(self, conn: PeerConnection,
+                         msg: _AnyMessageType,
+                         result_code: int | None = None,
+                         error_message: str | None = None) -> _AnyAnswerType:
         answer_msg = msg.to_answer()
-        answer_msg.origin_host = self.origin_host.encode()
-        answer_msg.origin_realm = self.realm_name.encode()
 
-        if hasattr(msg, "session_id"):
-            answer_msg.session_id = msg.session_id
-        if hasattr(msg, "proxy_info"):
-            answer_msg.proxy_info = msg.proxy_info
+        if isinstance(answer_msg, UndefinedMessage):
+            # it is not possible to set attributes for UndefinedMessages, so
+            # these have to be generated manually
+            if hasattr(msg, "session_id"):
+                answer_msg.append_avp(msg.find_avps((constants.AVP_SESSION_ID, 0))[0])
+
+            answer_msg.append_avp(Avp.new(
+                constants.AVP_ORIGIN_HOST, value=self.origin_host.encode()))
+            answer_msg.append_avp(Avp.new(
+                constants.AVP_ORIGIN_REALM, value=self.realm_name.encode()))
+
+            if hasattr(msg, "proxy_info"):
+                for avp in msg.find_avps((constants.AVP_PROXY_INFO, 0)):
+                    answer_msg.append_avp(avp)
+            if result_code is not None:
+                answer_msg.append_avp(Avp.new(
+                    constants.AVP_RESULT_CODE, value=result_code))
+            if error_message is not None:
+                answer_msg.append_avp(Avp.new(
+                    constants.AVP_ERROR_MESSAGE, value=error_message))
+        else:
+            answer_msg.origin_host = self.origin_host.encode()
+            answer_msg.origin_realm = self.realm_name.encode()
+
+            if hasattr(msg, "session_id"):
+                answer_msg.session_id = msg.session_id
+            if hasattr(msg, "proxy_info"):
+                answer_msg.proxy_info = msg.proxy_info
+            if result_code is not None:
+                answer_msg.result_code = result_code
+            if error_message is not None:
+                answer_msg.error_message = error_message
 
         return answer_msg
 
@@ -942,9 +972,10 @@ class Node:
             failed_avp = validate_message_avps(msg)
             if failed_avp:
                 self.logger.warning(f"{conn} message failed AVP validation")
-                err = self._generate_answer(conn, msg)
-                err.result_code = constants.E_RESULT_CODE_DIAMETER_MISSING_AVP
-                err.error_message = "Mandatory AVPs missing"
+                err = self._generate_answer(
+                    conn, msg,
+                    result_code=constants.E_RESULT_CODE_DIAMETER_MISSING_AVP,
+                    error_message="Mandatory AVPs missing")
                 err.failed_avp = FailedAvp(additional_avps=failed_avp)
                 self.send_message(conn, err)
                 return
@@ -959,10 +990,11 @@ class Node:
             self.logger.warning(
                 f"{conn} message is a retransmission of an already handled "
                 f"request, rejecting it")
-            err = self._generate_answer(conn, msg)
             # Spec doesn't say what error code to use?
-            err.result_code = constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY
-            err.error_messge = "Duplicate request detected"
+            err = self._generate_answer(
+                conn, msg,
+                result_code=constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY,
+                error_message="Duplicate request detected")
             self.send_message(conn, err)
             return
 
@@ -996,9 +1028,10 @@ class Node:
         except Exception as e:
             self.logger.error(f"{conn} failed to handle message: {e}",
                               exc_info=True)
-            err = self._generate_answer(conn, msg)
-            err.result_code = constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY
-            err.error_message = "Message handling error"
+            err = self._generate_answer(
+                conn, msg,
+                result_code=constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY,
+                error_message="Message handling error")
             self.send_message(conn, err)
 
     def _receive_app_request(self, conn: PeerConnection, message: _AnyMessageType):
@@ -1014,8 +1047,9 @@ class Node:
                 f"{conn} realm name not present in request "
                 f"{hex(message.header.hop_by_hop_identifier)}")
 
-            err = self._generate_answer(conn, message)
-            err.result_code = constants.E_RESULT_CODE_DIAMETER_APPLICATION_UNSUPPORTED
+            err = self._generate_answer(
+                conn, message,
+                result_code=constants.E_RESULT_CODE_DIAMETER_APPLICATION_UNSUPPORTED)
             self.send_message(conn, err)
             return
 
@@ -1025,8 +1059,9 @@ class Node:
                 f"{conn} realm {realm_name} not served by this node "
                 f"{hex(message.header.hop_by_hop_identifier)}")
 
-            err = self._generate_answer(conn, message)
-            err.result_code = constants.E_RESULT_CODE_DIAMETER_REALM_NOT_SERVED
+            err = self._generate_answer(
+                conn, message,
+                result_code=constants.E_RESULT_CODE_DIAMETER_REALM_NOT_SERVED)
             self.send_message(conn, err)
             return
 
@@ -1063,8 +1098,9 @@ class Node:
             f"{conn} no application ID {app_id} present to receive request "
             f"{hex(message.header.hop_by_hop_identifier)}")
 
-        err = self._generate_answer(conn, message)
-        err.result_code = constants.E_RESULT_CODE_DIAMETER_APPLICATION_UNSUPPORTED
+        err = self._generate_answer(
+            conn, message,
+            result_code=constants.E_RESULT_CODE_DIAMETER_APPLICATION_UNSUPPORTED)
         self.send_message(conn, err)
 
     def _receive_app_answer(self, conn: PeerConnection, message: Message):
