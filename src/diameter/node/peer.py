@@ -413,7 +413,12 @@ class PeerConnection:
                     f"ignoring")
                 return
 
-        self.message_handler(self, msg)
+        try:
+            self.message_handler(self, msg)
+        except Exception as e:
+            self.logger.warning(
+                f"failed to handle message with end-to-end ID "
+                f"{msg.header.end_to_end_identifier}: {repr(e)}")
 
     @property
     def is_receiver(self) -> bool:

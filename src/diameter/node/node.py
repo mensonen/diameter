@@ -249,10 +249,10 @@ class Node:
         # keys and origin-hosts as answers. This is mostly required for keeping
         # track of which requests have also received an answer, and for
         # retransmission checks.
-        self._origin_waiting_answer: dict[str, tuple[str, float]] = {}
+        self._origin_waiting_answer: dict[str, tuple[bytes, float]] = {}
         # A temporary list of sent end-by-end IDs, stored individually for each
         # origin-host, for retransmission check.
-        self._sent_answers: dict[str, deque[int]] = {}
+        self._sent_answers: dict[bytes, deque[int]] = {}
 
         self.vendor_ids: set[int] = set(
             vendor_ids or [i for i in constants.VENDORS.keys() if i > 0])
@@ -926,7 +926,7 @@ class Node:
 
     def _receive_message(self, conn: PeerConnection, msg: _AnyMessageType):
         """Message handler callback."""
-        if hasattr(msg, "origin_host"):
+        if hasattr(msg, "origin_host") and isinstance(msg.origin_host, bytes):
             # Record who originally sent a request, as this information is lost
             # by the time an answer will go out
             message_id = (f"{msg.header.hop_by_hop_identifier}:"
@@ -950,8 +950,10 @@ class Node:
                 return
 
         # rfc6733, 5.5.4, check for T flag and reject if already processed
-        if (hasattr(msg, "origin_host") and msg.header.is_request and
+        if (peer and peer.connection.state == PEER_READY and
+                hasattr(msg, "origin_host") and msg.header.is_request and
                 msg.header.is_retransmit and
+                isinstance(msg.origin_host, bytes) and
                 msg.origin_host in self._sent_answers and
                 msg.header.end_to_end_identifier in self._sent_answers[msg.origin_host]):
             self.logger.warning(
