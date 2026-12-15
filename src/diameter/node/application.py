@@ -315,7 +315,10 @@ class ThreadingApplication(Application):
                     recv_message,
                     result_code=constants.E_RESULT_CODE_DIAMETER_TOO_BUSY,
                     error_message="Insufficient resources to handle the request")
-                self.send_answer(answer)
+                try:
+                    self.send_answer(answer)
+                except Exception as e:
+                    logger.warning(f"{self} failed to send message: {repr(e)}")
                 continue
 
             process_message = threading.Thread(
@@ -341,7 +344,10 @@ class ThreadingApplication(Application):
             except Exception:
                 pass
             if isinstance(resp_message, Message):
-                self.send_answer(resp_message)
+                try:
+                    self.send_answer(resp_message)
+                except Exception as e:
+                    logger.warning(f"{self} failed to send message: {repr(e)}")
 
     def _process_recv_msg(self, message: Message):
         try:
