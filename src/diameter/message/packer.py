@@ -121,12 +121,18 @@ class Packer:
 
 
 class Unpacker:
-    """Unpacks various data representations from the given buffer."""
-    def __init__(self, data: bytes):
+    """Unpacks various data representations from the given buffer.
+
+    The buffer is held as a `memoryview`, so that slicing it does not copy
+    the underlying bytes.
+    """
+    def __init__(self, data: bytes | memoryview):
         self.reset(data)
 
-    def reset(self, data: bytes):
-        self.__buf: bytes = data
+    def reset(self, data: bytes | memoryview):
+        if not isinstance(data, memoryview):
+            data = memoryview(data)
+        self.__buf: memoryview = data
         self.__pos: int = 0
 
     def get_position(self) -> int:
@@ -136,7 +142,7 @@ class Unpacker:
         self.__pos = position
 
     def get_buffer(self) -> bytes:
-        return self.__buf
+        return self.__buf.tobytes()
 
     def done(self):
         if self.__pos < len(self.__buf):
@@ -149,28 +155,25 @@ class Unpacker:
     def unpack_char(self) -> int:
         i = self.__pos
         self.__pos = j = i+1
-        data = self.__buf[i:j]
-        if len(data) < 1:
+        if j > len(self.__buf):
             raise EOFError("Not enough bytes left to unpack")
-        return struct.unpack(">B", data)[0]
+        return struct.unpack_from(">B", self.__buf, i)[0]
 
     @raise_conversion_error
     def unpack_uint(self) -> int:
         i = self.__pos
         self.__pos = j = i+4
-        data = self.__buf[i:j]
-        if len(data) < 4:
+        if j > len(self.__buf):
             raise EOFError("Not enough bytes left to unpack")
-        return struct.unpack(">L", data)[0]
+        return struct.unpack_from(">L", self.__buf, i)[0]
 
     @raise_conversion_error
     def unpack_int(self) -> int:
         i = self.__pos
         self.__pos = j = i+4
-        data = self.__buf[i:j]
-        if len(data) < 4:
+        if j > len(self.__buf):
             raise EOFError("Not enough bytes left to unpack")
-        return struct.unpack('>l', data)[0]
+        return struct.unpack_from('>l', self.__buf, i)[0]
 
     unpack_enum = unpack_int
 
@@ -192,22 +195,25 @@ class Unpacker:
     def unpack_float(self) -> float:
         i = self.__pos
         self.__pos = j = i+4
-        data = self.__buf[i:j]
-        if len(data) < 4:
+        if j > len(self.__buf):
             raise EOFError("Not enough bytes left to unpack")
-        return struct.unpack(">f", data)[0]
+        return struct.unpack_from(">f", self.__buf, i)[0]
 
     @raise_conversion_error
     def unpack_double(self) -> float:
         i = self.__pos
         self.__pos = j = i+8
-        data = self.__buf[i:j]
-        if len(data) < 8:
+        if j > len(self.__buf):
             raise EOFError("Not enough bytes left to unpack")
-        return struct.unpack(">d", data)[0]
+        return struct.unpack_from(">d", self.__buf, i)[0]
 
     @raise_conversion_error
-    def unpack_fstring(self, n: int) -> bytes:
+    def unpack_fstring_view(self, n: int) -> memoryview:
+        """Unpack a fixed length string as a view into the buffer.
+
+        Same as `unpack_fstring`, but does not copy bytes. The returned view
+        keeps the underlying buffer unchanged.
+        """
         if n < 0:
             raise ValueError("fstring size must be a positive value")
         i = self.__pos
@@ -217,7 +223,11 @@ class Unpacker:
         self.__pos = j
         return self.__buf[i:i+n]
 
+    def unpack_fstring(self, n: int) -> bytes:
+        return self.unpack_fstring_view(n).tobytes()
+
     unpack_fopaque = unpack_fstring
+    unpack_fopaque_view = unpack_fstring_view
 
     def unpack_string(self) -> bytes:
         n = self.unpack_uint()
