@@ -13,6 +13,8 @@ from typing import Callable, TypeVar
 
 from ..message import constants
 from ..message import MessageHeader, Message, dump
+from ..message.avp import Avp
+from ..message.avp.errors import AvpInvalidLengthError
 from ._helpers import SecondSlotCounter, SequenceGenerator, StoppableThread
 
 
@@ -81,6 +83,9 @@ DISCONNECT_REASON_UNKNOWN = 0x40
 PEER_READY_STATES: tuple[int, ...] = (PEER_READY, PEER_READY_WAITING_DWA)
 _AnyMessageType = TypeVar("_AnyMessageType", bound=Message)
 _AnyAnswerType = TypeVar("_AnyAnswerType", bound=Message)
+_MsgHandlerType = Callable[["PeerConnection", Message], None]
+_EMsgHandlerType = Callable[
+    ["PeerConnection", Message, int, str, list[Avp] | None], None]
 
 
 class PeerLogAdapter(logging.LoggerAdapter):
@@ -374,10 +379,10 @@ class PeerConnection:
         self.ip: list[str] | str = peer_ip
         """The actual peer IP address(es) that the connection socket is 
         connected with."""
-        self.message_handler: Callable[[PeerConnection, _AnyMessageType], None] = lambda p, m: None
+        self.message_handler: _MsgHandlerType = lambda p, m: None
         """A callback function that will be called each time a diameter 
         message is received. This should always be `Node._receive_message`."""
-        self.error_message_handler: Callable[[PeerConnection, _AnyMessageType, int, str], None] = lambda p, m, i, s: None
+        self.error_message_handler: _EMsgHandlerType = lambda p, m, i, s, a: None
         """A callback function that will be called each time a diameter 
         message is received taht the peer connection cannot reliably parse,
         but which still should be replied to. This should always be 
@@ -436,8 +441,9 @@ class PeerConnection:
                 f"{msg.header.end_to_end_identifier}: {repr(e)}")
 
     def __dispatch_error_message(self, msg: _AnyMessageType, result_code: int,
-                                 error_message: str):
-        self.error_message_handler(self, msg, result_code, error_message)
+                                 error_message: str,
+                                 avps: list[Avp] | None = None):
+        self.error_message_handler(self, msg, result_code, error_message, avps)
 
     @property
     def is_receiver(self) -> bool:
@@ -625,8 +631,32 @@ class PeerConnection:
                                 "The message length exceeds the maximum allowed")
 
                         else:
-                            message = Message.from_bytes(
-                                self._read_buffer[:msg_header.length])
+                            try:
+                                message = Message.from_bytes(
+                                    self._read_buffer[:msg_header.length])
+                            except AvpInvalidLengthError as e:
+                                self.logger.warning(
+                                    f"failed to decode message: {str(e)}")
+                                # this is not fully spec-compliant; if the
+                                # message had a session-ID, we're required to
+                                # echo it back, but it's lost as the raised
+                                # AvpInvalidLengthError has aborted the message
+                                # parsing and we can't parse it again without
+                                # raising another AvpInvalidLengthError.
+                                # Therefore we are just returning back an empty
+                                # message with failed AVPs set and a result code
+                                err_msg = Message.from_bytes(
+                                    self._read_buffer[:msg_header.length_header])
+                                self.__dispatch_error_message(
+                                    err_msg,
+                                    constants.E_RESULT_CODE_DIAMETER_INVALID_AVP_LENGTH,
+                                    str(e),
+                                    avps=[Avp.new(
+                                        constants.AVP_FAILED_AVP,
+                                        value=[e.failed_avp])
+                                    ]
+                                )
+
                             self.reset_last_message()
                         self._read_buffer = self._read_buffer[msg_header.length:]
 

@@ -1086,7 +1086,8 @@ class Node:
             self.send_message(conn, err)
 
     def _receive_error_message(self, conn: PeerConnection, msg: _AnyMessageType,
-                               result_code: int, error_message: str):
+                               result_code: int, error_message: str,
+                               avps: list[Avp] | None = None):
         """Message handler callback for faulty mesages.
 
         Called by a `PeerConnection` instance, when receiving messages that
@@ -1116,9 +1117,10 @@ class Node:
         if peer:
             peer.statistics.add_received_req()
 
-        err = self._generate_answer(conn, msg)
-        err.result_code = result_code
-        err.error_message = error_message
+        err = self._generate_answer(conn, msg, result_code, error_message)
+        if avps:
+            for avp in avps:
+                err.append_avp(avp)
         self.send_message(conn, err)
         return
 
