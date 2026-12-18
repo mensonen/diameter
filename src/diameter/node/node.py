@@ -334,6 +334,14 @@ class Node:
         self.validate_received_request_avps: bool = True
         """When enabled, validates presence of all required AVPs in all
         received request messages."""
+        self.wait_answer_timeout: int = 60
+        """The absolute maximum time in seconds, that the node will wait for an
+        answer to arrive to a request. Answer messages arriving after this 
+        timeout will never be routed to the correct peer and therefore also 
+        not passed on to a waiting application. This should be aligned with the
+        `timeout` function argument in 
+        [`Application.send_request`](diameter.node.application.Application.send_request)
+        and it should always be set to a higher value, as it is by default."""
 
         rp, wp = os.pipe()
         self.interrupt_read = rp
@@ -370,6 +378,8 @@ class Node:
 
         self.tcp_sockets: list[socket.socket] = []
         self.sctp_sockets: list[sctp.sctpsocket] = []
+        self._cleanup_thread: StoppableThread = StoppableThread(
+            target=self._cleanup)
         self._connection_thread: StoppableThread = StoppableThread(
             target=self._handle_connections)
         self._stat_collect_thread: StoppableThread = StoppableThread(
@@ -521,6 +531,42 @@ class Node:
 
         if conn.last_read_since > idle_timeout:
             self.send_dwr(conn)
+
+    def _cleanup(self, _thread: StoppableThread):
+        interval = time.time()
+        while not _thread.is_stopped:
+            if time.time() - interval <= 10:
+                time.sleep(2)
+                continue
+
+            cleanup_messages = []
+            # looping over a copy as the dictionary will change while reading
+            for message_id, waiting in list(self._origin_waiting_answer.items()):
+                orig_host, create_time = waiting
+                if time.time() - create_time > self.wait_answer_timeout:
+                    self.logger.debug(
+                        f"timed out waiting for an answer to message_id "
+                        f"{message_id} from {orig_host}")
+                    cleanup_messages.append(message_id)
+
+            for message_id in cleanup_messages:
+                self._origin_waiting_answer.pop(message_id, None)
+
+            # looping over a copy as the dictionary will change while reading
+            for host_identity, waiting in list(self._peer_waiting_answer.items()):
+                timed_out_messages = []
+                for message_id, created_at in list(waiting.items()):
+                    if time.time() - created_at > self.wait_answer_timeout:
+                        self.logger.warning(
+                            f"timed out waiting for an answer to message "
+                            f"{message_id} for peer {host_identity}; the answer "
+                            f"will be discarded")
+                        timed_out_messages.append(message_id)
+
+                for message_id in timed_out_messages:
+                    self._peer_waiting_answer[host_identity].pop(message_id, None)
+
+            interval = time.time()
 
     def _collect_stats(self, _thread: StoppableThread):
         interval = time.time()
@@ -959,7 +1005,9 @@ class Node:
 
     def _receive_message(self, conn: PeerConnection, msg: _AnyMessageType):
         """Message handler callback."""
-        if hasattr(msg, "origin_host") and isinstance(msg.origin_host, bytes):
+        if (msg.header.is_request
+                and hasattr(msg, "origin_host")
+                and isinstance(msg.origin_host, bytes)):
             # Record who originally sent a request, as this information is lost
             # by the time an answer will go out
             message_id = (f"{msg.header.hop_by_hop_identifier}:"
@@ -1050,7 +1098,6 @@ class Node:
         released with an error.
         """
         if not msg.header.is_request:
-
             message_id = (f"{msg.header.hop_by_hop_identifier}:"
                           f"{msg.header.end_to_end_identifier}")
             app = self._app_waiting_answer.pop(message_id, None)
@@ -1162,7 +1209,7 @@ class Node:
                 f"{hex(message.header.hop_by_hop_identifier)}")
             return
 
-        app = self._app_waiting_answer[message_id]
+        app = self._app_waiting_answer.pop(message_id, None)
         if app not in self.applications:
             self.logger.warning(
                 f"{conn} application ID {app_id} wants to receive answer "
@@ -1212,7 +1259,7 @@ class Node:
 
         self._sent_answers[origin_host].append(message.header.end_to_end_identifier)
 
-        del self._origin_waiting_answer[message_id]
+        self._origin_waiting_answer.pop(message_id, None)
 
         peer = self._find_connection_peer(conn)
         if peer:
@@ -1627,7 +1674,7 @@ class Node:
         # Remove pending answer tracking; we cannot know if the peer will
         # persist its hop-by-hop IDs over reconnect.
         if conn.host_identity in self._peer_waiting_answer:
-            del self._peer_waiting_answer[conn.host_identity]
+            self._peer_waiting_answer.pop(conn.host_identity, None)
 
         # Check if this was the last available peer for an app and clear app
         # ready flag if so, resulting in `wait_for_ready` to block again.
@@ -1720,7 +1767,7 @@ class Node:
         """
         message_id = message.header.hop_by_hop_identifier
         waiting_host_identity = None
-        for host_identity, messages in self._peer_waiting_answer.items():
+        for host_identity, messages in list(self._peer_waiting_answer.items()):
             if message_id in messages:
                 waiting_host_identity = host_identity
                 break
@@ -1729,7 +1776,7 @@ class Node:
             raise NotRoutable(
                 f"No peer is waiting for an answer with ID {hex(message_id)}")
 
-        del self._peer_waiting_answer[waiting_host_identity][message_id]
+        self._peer_waiting_answer[waiting_host_identity].pop(message_id, None)
 
         conn = None
         for connected_peer in self.connections.values():
@@ -1843,7 +1890,7 @@ class Node:
                 message_id in self._peer_waiting_answer[conn.host_identity]):
             # cleanup in case someone is sending messages directly without
             # using _route_answer
-            del self._peer_waiting_answer[conn.host_identity][message_id]
+            self._peer_waiting_answer[conn.host_identity].pop(message_id, None)
         conn.add_out_msg(message)
         if not message.header.is_request:
             self._record_answer(conn, message)
@@ -1887,6 +1934,7 @@ class Node:
 
         self._stat_collect_thread.start()
         self._connection_thread.start()
+        self._cleanup_thread.start()
 
         for peer in self.peers.values():
             if peer.persistent:
@@ -1946,6 +1994,8 @@ class Node:
         self._connection_thread.join(self.wakeup_interval + 1)
         self._stat_collect_thread.stop()
         self._stat_collect_thread.join(2)
+        self._cleanup_thread.stop()
+        self._cleanup_thread.join(2)
 
         self.logger.debug("closing listening sockets")
         for tcp_socket in self.tcp_sockets:
@@ -1961,6 +2011,31 @@ class Node:
         self.logger.debug("stopping threading applications")
         for app in self.applications:
             app.stop()
+
+    def timeout_answer(self, app: Application, message: Message):
+        """Flag a message as timed out.
+
+        This method is provided for applications, so that they can inform the
+        parent node that they are no longer interested in receiving an answer
+        to a request. When called, any answer matching the given request
+        message will simply be dropped. This is already called automatically by
+        [`Application.send_request`][diameter.node.application.Application.send_request],
+        but can be also called manually at any time if necessary.
+        """
+        if not message.header.is_request:
+            return
+
+        message_id = (f"{message.header.hop_by_hop_identifier}:"
+                      f"{message.header.end_to_end_identifier}")
+
+        self.logger.warning(f"{app} has timed out waiting for answer to "
+                            f"message {message_id}; the answer will no longer "
+                            f"be routed correctly")
+
+        if message_id not in self._app_waiting_answer:
+            return
+
+        self._app_waiting_answer.pop(message_id, None)
 
 
 from .application import AnswerDiscarded, Application

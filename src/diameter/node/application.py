@@ -237,6 +237,7 @@ class Application:
 
         try:
             if waiting.event.wait(timeout) is not True:
+                self.node.timeout_answer(self, message)
                 raise TimeoutError("Timed out waiting for answer")
 
             if waiting.error is not None:
