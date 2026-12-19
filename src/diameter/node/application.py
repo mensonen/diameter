@@ -361,6 +361,8 @@ class ThreadingApplication(Application):
                     f"{self} failed to spawn a thread for calling "
                     f"`handle_request`: {e}, discarded message "
                     f"{hex(recv_message.header.hop_by_hop_identifier)}")
+                # clean up the thread slot we reserved
+                self._thread_slots.get_nowait()
 
     def _wait_for_resp_msg(self, _thread):
         while True:
@@ -370,10 +372,6 @@ class ThreadingApplication(Application):
                 resp_message = self._resp_msg_queue.get(True, timeout=3)
             except queue.Empty:
                 continue
-            try:
-                self._thread_slots.get(block=False)
-            except Exception:
-                pass
             if isinstance(resp_message, Message):
                 try:
                     self.send_answer(resp_message)
@@ -381,6 +379,7 @@ class ThreadingApplication(Application):
                     logger.warning(f"{self} failed to send message: {repr(e)}")
 
     def _process_recv_msg(self, message: Message):
+        answer = None
         try:
             answer = self.handle_request(message)
         except Exception as e:
@@ -388,6 +387,14 @@ class ThreadingApplication(Application):
             answer = self.generate_answer(
                 message,
                 result_code=constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY)
+        finally:
+            # clean up the thread slot we reserved in any case; on answers, on
+            # errors and on empty answers
+            try:
+                self._thread_slots.get_nowait()
+            except Exception:
+                pass
+
         if answer is not None:
             self._resp_msg_queue.put(answer)
 
