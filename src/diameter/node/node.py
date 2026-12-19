@@ -228,7 +228,12 @@ class Node:
 
         """
         self._busy_lock = threading.Lock()
+        # A dictionary keeping track of incoming connections that belong to
+        # unknown peers (peer assignment done at CER/CEA.
         self._half_ready_connections: dict[str, PeerConnection] = {}
+        # A dictionary keeping track of all connections that are waiting for
+        # CER/CEA to complete.
+        self._unfinished_cer_connections: dict[str, PeerConnection] = {}
         self._started = False
         self._stopping = False
         # This represents roughly the routing table described in rfc6733 2.7;
@@ -334,6 +339,11 @@ class Node:
         self.validate_received_request_avps: bool = True
         """When enabled, validates presence of all required AVPs in all
         received request messages."""
+        self.max_unfinished_cer_connections: int = 100
+        """Maximum amount of connections to hold, which have not yet completed
+        CER/CEA. Any connection attempt received from an unknown peer, which
+        would exceed this threshold will be rejected. This amount includes
+        also the outgoing connections from this node."""
         self.wait_answer_timeout: int = 60
         """The absolute maximum time in seconds, that the node will wait for an
         answer to arrive to a request. Answer messages arriving after this 
@@ -419,6 +429,7 @@ class Node:
                 f"rejecting a new connection attempt from {conn.node_name}, "
                 f"because the node is shutting down")
             peer_socket.close()
+            conn.close(signal_node=False)
             return None
 
         with self._busy_lock:
@@ -428,6 +439,7 @@ class Node:
                     f"rejecting a new connection attempt from "
                     f"{conn.node_name}, as the peer is already connected")
                 peer_socket.close()
+                conn.close(signal_node=False)
                 return None
 
             conn.ident = self._generate_connection_id()
@@ -436,6 +448,7 @@ class Node:
             self.connections[conn.ident] = conn
             self.peer_sockets[conn.ident] = peer_socket
             self.socket_peers[conn.socket_fileno] = conn
+            self._unfinished_cer_connections[conn.ident] = conn
 
         peer = self._find_connection_peer(conn)
         if peer and not peer.connection:
@@ -659,6 +672,7 @@ class Node:
 
     def _flag_peer_as_connected(self, conn: PeerConnection):
         conn.state = PEER_CONNECTED
+        conn.reset_last_read()
         peer = self._find_connection_peer(conn)
         if peer:
             peer.last_connect = int(time.time())
@@ -667,6 +681,9 @@ class Node:
             f"{conn} is now connected, waiting CER/CEA to complete")
 
     def _flag_connection_as_ready(self, conn: PeerConnection):
+        if conn.ident in self._unfinished_cer_connections:
+            del self._unfinished_cer_connections[conn.ident]
+
         conn.state = PEER_READY
         for app_peers in self._peer_routes.values():
             for app, peers in app_peers.items():
@@ -886,6 +903,23 @@ class Node:
         clientsocket.setblocking(False)
         self.connection_logger.debug(
             f"new client {proto_name} connection from {ip}:{port}")
+
+        if len(self._unfinished_cer_connections) >= self.max_unfinished_cer_connections:
+            permit_known = False
+            for peer in self.peers.values():
+                if ip in peer.ip_addresses:
+                    permit_known = True
+                    break
+
+            if not permit_known:
+                self.logger.warning(
+                    f"rejecting a new {proto_name} connection attempt from "
+                    f"an unknown peer at {ip}:{port}, because the node has "
+                    f"exceeded the maximum number of connections "
+                    f"({self.max_unfinished_cer_connections}) that have not "
+                    f"finished CER/CEA")
+                clientsocket.close()
+                return None
 
         conn = PeerConnection(ip, port, PEER_RECV,
                               interrupt_fileno=self.interrupt_write)
@@ -1675,6 +1709,9 @@ class Node:
         # persist its hop-by-hop IDs over reconnect.
         if conn.host_identity in self._peer_waiting_answer:
             self._peer_waiting_answer.pop(conn.host_identity, None)
+
+        if conn.ident in self._unfinished_cer_connections:
+            self._unfinished_cer_connections.pop(conn.ident, None)
 
         # Check if this was the last available peer for an app and clear app
         # ready flag if so, resulting in `wait_for_ready` to block again.
