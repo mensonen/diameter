@@ -11,7 +11,7 @@ from typing import Any, TypeVar, Type
 
 from ..constants import VENDORS
 from ..packer import ConversionError, Packer, Unpacker
-from .errors import AvpDecodeError, AvpEncodeError
+from .errors import AvpDecodeError, AvpEncodeError, AvpInvalidLengthError
 
 
 class Avp:
@@ -206,10 +206,24 @@ class Avp:
         """
         avp_code = unpacker.unpack_uint()
         flags_len = unpacker.unpack_uint()
+
         avp_flags = flags_len >> 24
         avp_length = flags_len & 0x00ffffff
-        avp_length -= 8
 
+        min_length = 12 if avp_flags & Avp.avp_flag_vendor else 8
+        if avp_length < min_length:
+            avp_vendor_id = 0
+            if avp_flags & Avp.avp_flag_vendor:
+                avp_vendor_id = unpacker.unpack_uint()
+            failed_avp = Avp(avp_code, avp_vendor_id, b"", avp_flags)
+
+            raise AvpInvalidLengthError(
+                f"AVP code {avp_code}, vendor flag set: "
+                f"{bool(avp_flags & Avp.avp_flag_vendor)}, has an invalid "
+                f"length {avp_length}",
+                failed_avp)
+
+        avp_length -= 8
         avp_vendor_id = 0
         if avp_flags & Avp.avp_flag_vendor:
             avp_vendor_id = unpacker.unpack_uint()
