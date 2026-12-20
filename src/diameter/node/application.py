@@ -14,6 +14,7 @@ from __future__ import annotations
 import queue
 import logging
 import threading
+import time
 
 from typing import TypeVar, Callable
 
@@ -298,7 +299,8 @@ class ThreadingApplication(Application):
     def __init__(self, application_id: int = None,
                  is_acct_application: bool = False,
                  is_auth_application: bool = False,
-                 max_threads: int = 0):
+                 max_threads: int = 128,
+                 max_thread_wait: float = 3):
         """Create a new threading diameter application.
 
         Args:
@@ -308,14 +310,25 @@ class ThreadingApplication(Application):
             max_threads: Maximum threads to start simultaneously for processing
                 messages. When maximum thread count is reached, the application
                 does not handle any further messages, until at least one of the
-                already started threads has exited. If set to 0, the amount of
-                threads to spawn is unlimited.
+                already started threads has exited. A thread exits when its
+                message handling work is done, before an answer is sent out.
+                If set to 0, the amount of threads to spawn is unlimited.
+            max_thread_wait: The maximum amount of time in seconds to wait for
+                a thread slot to become available, if `max_threads` is > 0 and
+                the maximum amount of threads has already been reached. This
+                value should be aligned with what the remote peers are
+                comfortable to wait for, before either receiving an answer, or
+                a `DIAMETER_TOO_BUSY` error response. It should be ensured
+                that the typical time in seconds spent in `handle_request`,
+                multiplied by the amount of incoming requests per second,
+                stays below `max_threads`.
 
         """
         super().__init__(application_id, is_acct_application,
                          is_auth_application)
 
-        # Queue where node produced messages arrive
+        # Queue where node produced messages arrive. Contains tuples of time the
+        # message was queued plus the message itself
         self._recv_msg_queue = queue.Queue()
         # Queue where user-implemented `handle_message` results drop
         self._resp_msg_queue = queue.Queue()
@@ -325,6 +338,7 @@ class ThreadingApplication(Application):
         # the threads that have been spawned. Right now it's just filled with
         # `Nones`.
         self._thread_slots = queue.Queue(maxsize=max_threads)
+        self._max_thread_wait = max_thread_wait
 
         self._recv_queue_consumer = StoppableThread(
             target=self._wait_for_recv_msg)
@@ -336,11 +350,22 @@ class ThreadingApplication(Application):
             if _thread.is_stopped:
                 break
             try:
-                recv_message = self._recv_msg_queue.get(True, timeout=3)
+                queued_at, recv_message = self._recv_msg_queue.get(True, timeout=3)
             except queue.Empty:
                 continue
+
+            # Ensure that requests that have been waiting for longer than
+            # _max_thread_wait get a DIAMETER_TOO_BUSY error immediately.
+            # Without this, we would be responding to those requests only
+            # once every loop, i.e. at _max_thread_wait second intervals.
+            # When we are alread too busy to answer, this will just result in
+            # a gigantic backlog and even more retransmissions from the peers.
+            wait_for = self._max_thread_wait - (time.monotonic() - queued_at)
             try:
-                self._thread_slots.put(None, timeout=5)
+                if wait_for > 0:
+                    self._thread_slots.put(None, timeout=wait_for)
+                else:
+                    self._thread_slots.put_nowait(None)
             except queue.Full:
                 answer = self.generate_answer(
                     recv_message,
@@ -361,6 +386,8 @@ class ThreadingApplication(Application):
                     f"{self} failed to spawn a thread for calling "
                     f"`handle_request`: {e}, discarded message "
                     f"{hex(recv_message.header.hop_by_hop_identifier)}")
+                # clean up the thread slot we reserved
+                self._thread_slots.get_nowait()
 
     def _wait_for_resp_msg(self, _thread):
         while True:
@@ -370,10 +397,6 @@ class ThreadingApplication(Application):
                 resp_message = self._resp_msg_queue.get(True, timeout=3)
             except queue.Empty:
                 continue
-            try:
-                self._thread_slots.get(block=False)
-            except Exception:
-                pass
             if isinstance(resp_message, Message):
                 try:
                     self.send_answer(resp_message)
@@ -381,6 +404,7 @@ class ThreadingApplication(Application):
                     logger.warning(f"{self} failed to send message: {repr(e)}")
 
     def _process_recv_msg(self, message: Message):
+        answer = None
         try:
             answer = self.handle_request(message)
         except Exception as e:
@@ -388,6 +412,14 @@ class ThreadingApplication(Application):
             answer = self.generate_answer(
                 message,
                 result_code=constants.E_RESULT_CODE_DIAMETER_UNABLE_TO_COMPLY)
+        finally:
+            # clean up the thread slot we reserved in any case; on answers, on
+            # errors and on empty answers
+            try:
+                self._thread_slots.get_nowait()
+            except Exception:
+                pass
+
         if answer is not None:
             self._resp_msg_queue.put(answer)
 
@@ -404,7 +436,7 @@ class ThreadingApplication(Application):
         raise NotImplementedError("handle_request must be overridden")
 
     def receive_request(self, message: Message):
-        self._recv_msg_queue.put(message)
+        self._recv_msg_queue.put((time.monotonic(), message))
 
     def start(self):
         self._resp_queue_consumer.start()
@@ -450,7 +482,8 @@ class SimpleThreadingApplication(ThreadingApplication):
     def __init__(self, application_id: int = None,
                  is_acct_application: bool = False,
                  is_auth_application: bool = False,
-                 max_threads: int = 0,
+                 max_threads: int = 128,
+                 max_thread_wait: float = 3,
                  request_handler: Callable = None):
         """Create a new threading diameter application.
 
@@ -461,8 +494,18 @@ class SimpleThreadingApplication(ThreadingApplication):
             max_threads: Maximum threads to start simultaneously for processing
                 messages. When maximum thread count is reached, the application
                 does not handle any further messages, until at least one of the
-                already started threads has exited. If set to 0, the amount of
-                threads to spawn is unlimited.
+                already started threads has exited. A thread exits when its
+                message handling work is done, before an answer is sent out.
+                If set to 0, the amount of threads to spawn is unlimited.
+            max_thread_wait: The maximum amount of time in seconds to wait for
+                a thread slot to become available, if `max_threads` is > 0 and
+                the maximum amount of threads has already been reached. This
+                value should be aligned with what the remote peers are
+                comfortable to wait for, before either receiving an answer, or
+                a `DIAMETER_TOO_BUSY` error response. It should be ensured
+                that the typical time in seconds spent in `request_handler`,
+                multiplied by the amount of incoming requests per second,
+                stays below `max_threads`.
             request_handler: Any callable that will be called whenever a
                 request is received. It will receive an instance of the app and
                 request message as its arguments and is expected to return an
@@ -472,7 +515,8 @@ class SimpleThreadingApplication(ThreadingApplication):
         super().__init__(application_id,
                          is_acct_application=is_acct_application,
                          is_auth_application=is_auth_application,
-                         max_threads=max_threads)
+                         max_threads=max_threads,
+                         max_thread_wait=max_thread_wait)
         self._request_handler = request_handler
 
     def handle_request(self, message: Message) -> Message | None:
