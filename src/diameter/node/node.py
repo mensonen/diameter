@@ -33,6 +33,8 @@ from .peer import *
 
 SOFT_SOCKET_FAILURES = (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS,
                         errno.ENOSR, errno.EINTR)
+SOCKET_ACCEPT_PAUSE_FAILURES = (errno.EMFILE, errno.ENFILE, errno.ENOBUFS,
+                                errno.ENOMEM)
 
 # selector key data markers for sockets that are not peer connections
 _SELECTOR_INTERRUPT = "interrupt"
@@ -352,12 +354,19 @@ class Node:
         `timeout` function argument in 
         [`Application.send_request`](diameter.node.application.Application.send_request)
         and it should always be set to a higher value, as it is by default."""
+        self.connection_accept_pause: float = 1
+        """Time in seconds to pause accepting new connections, in case the node
+        has ran out of file descriptors or memory."""
 
         rp, wp = os.pipe()
         self.interrupt_read = rp
         self.interrupt_write = wp
         # events currently registered per peer socket; connection thread only
         self._peer_events: dict[socket.socket | sctp.sctpsocket, int] = {}
+        # listening sockets temporarily removed from the selector, mapped to
+        # the time they can be resumed and their selector data
+        self._paused_listeners: dict[socket.socket | sctp.sctpsocket,
+                                     tuple[float, str]] = {}
         # the TCP and SCTP sockets will be registered on the node's thread
         # start, so that it is owned only by the current thread
         self._selector = selector()
@@ -836,20 +845,39 @@ class Node:
                 return
 
             self._update_selector()
-            events = self._selector.select(self.wakeup_interval)
+            timeout = self.wakeup_interval
+            if self._paused_listeners:
+                timeout = min(timeout, self._resume_listeners())
+            events = self._selector.select(timeout)
 
             # read first, then write
             for key, mask in events:
                 if mask & EVENT_READ:
-                    self._on_readable(key)
+                    try:
+                        self._on_readable(key)
+                    except Exception as e:
+                        self.connection_logger.exception(
+                            f"failed to handle a readable event: {e}")
             for key, mask in events:
                 if mask & EVENT_WRITE:
-                    self._on_writable(key.fileobj, key.data)
+                    try:
+                        self._on_writable(key.fileobj, key.data)
+                    except Exception as e:
+                        self.connection_logger.exception(
+                            f"failed to handle a writable event for "
+                            f"{key.data}: {e}")
 
             for conn in list(self.connections.values()):
-                self._check_timers(conn)
-
-            self._reconnect_peers()
+                try:
+                    self._check_timers(conn)
+                except Exception as e:
+                    self.connection_logger.warning(
+                        f"failed to check timers for {conn}: {e}")
+            try:
+                self._reconnect_peers()
+            except Exception as e:
+                self.logger.exception(
+                    f"failed to reconnect peers: {e}")
 
     def _on_readable(self, key: SelectorKey):
         if key.data == _SELECTOR_INTERRUPT:
@@ -899,7 +927,19 @@ class Node:
         proto_name = "TCP" if proto == PEER_TRANSPORT_TCP else "SCTP"
         self.connection_logger.debug(
             f"received an {proto_name} connection attempt")
-        clientsocket, (ip, port) = listen_socket.accept()
+        try:
+            clientsocket, (ip, port) = listen_socket.accept()
+        except OSError as e:
+            if e.errno in SOCKET_ACCEPT_PAUSE_FAILURES:
+                # running out of file descriptors or memory will throw the node
+                # into a 100% CPU loop until resources become available again,
+                # so pausing listener for a while
+                self._pause_listener(listen_socket, proto, e)
+            else:
+                self.connection_logger.warning(
+                    f"connection attempt aborted: {e}")
+            return None
+
         clientsocket.setblocking(False)
         self.connection_logger.debug(
             f"new client {proto_name} connection from {ip}:{port}")
@@ -921,8 +961,15 @@ class Node:
                 clientsocket.close()
                 return None
 
-        conn = PeerConnection(ip, port, PEER_RECV,
-                              interrupt_fileno=self.interrupt_write)
+        try:
+            conn = PeerConnection(ip, port, PEER_RECV,
+                                  interrupt_fileno=self.interrupt_write)
+        except Exception as e:
+            self.connection_logger.warning(
+                f"failed to start a peer connection: {e}, closing socket")
+            clientsocket.close()
+            return None
+
         conn.state = PEER_CONNECTED
         self._add_peer_connection(conn, clientsocket, proto)
 
@@ -1036,6 +1083,46 @@ class Node:
                     f"send, closing socket")
                 self.close_connection_socket(
                     conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
+    def _pause_listener(self, listen_socket: socket.socket | sctp.sctpsocket,
+                        proto: int, error: OSError):
+        """Stop accepting connections on a listener for a while."""
+        data = (_SELECTOR_TCP_LISTENER if proto == PEER_TRANSPORT_TCP
+                else _SELECTOR_SCTP_LISTENER)
+
+        self._forget_socket(listen_socket)
+        self._paused_listeners[listen_socket] = (
+            time.monotonic() + self.connection_accept_pause, data)
+
+        self.connection_logger.error(
+            f"cannot accept new connections: {error}, pausing for "
+            f"{self.connection_accept_pause} seconds")
+
+    def _resume_listeners(self) -> float:
+        """Register paused listeners again, once their pause has passed.
+
+        Returns:
+            Seconds until the next paused listener is due to be resumed, or
+                `wakeup_interval`, if none remain paused.
+        """
+        now = time.monotonic()
+        next_resume = self.wakeup_interval
+        paused = list(self._paused_listeners.items())
+
+        for listen_socket, (resume_at, data) in paused:
+            if resume_at > now:
+                next_resume = min(next_resume, resume_at - now)
+                continue
+
+            del self._paused_listeners[listen_socket]
+
+            try:
+                self._selector.register(listen_socket, EVENT_READ, data)
+            except (KeyError, ValueError, OSError) as e:
+                self.connection_logger.warning(
+                    f"failed to resume a listening socket: {e}")
+
+        return next_resume
 
     def _receive_message(self, conn: PeerConnection, msg: _AnyMessageType):
         """Message handler callback."""
