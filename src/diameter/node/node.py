@@ -359,6 +359,8 @@ class Node:
         has ran out of file descriptors or memory."""
 
         rp, wp = os.pipe()
+        os.set_blocking(rp, False)
+        os.set_blocking(wp, False)
         self.interrupt_read = rp
         self.interrupt_write = wp
         # events currently registered per peer socket; connection thread only
@@ -891,35 +893,40 @@ class Node:
 
     def _on_interrupt(self):
         """Handle a peer interrupting socket selector."""
-        conn_id = os.read(self.interrupt_read, 6).hex()
-        conn = self.connections.get(conn_id)
-        if conn:
-            self.connection_logger.debug(f"{conn} wants attention")
-            if conn.state == PEER_CLOSED:
-                self.close_connection_socket(
-                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+        conn_id_batch = os.read(self.interrupt_read, 6 * 1024)
+        conn_ids = set(conn_id_batch[i:i + 6].hex()
+                       for i in range(0, len(conn_id_batch), 6))
 
-            elif len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
+        for conn_id in conn_ids:
+            conn = self.connections.get(conn_id)
+            if conn:
+                self.connection_logger.debug(f"{conn} wants attention")
+                if conn.state == PEER_CLOSED:
+                    self.close_connection_socket(
+                        conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
+                elif len(conn.write_buffer) == 0 and conn.state == PEER_CLOSING:
+                    self.connection_logger.debug(
+                        f"{conn} in CLOSING state and no more bytes to "
+                        f"send, closing socket")
+                    self.close_connection_socket(
+                        conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
+
+                elif (conn.state != PEER_CONNECTING and
+                      len(conn.write_buffer) > 0):
+                    # new bytes queued by a peer; write directly into the
+                    # relevant socket, instead of waiting for write readiness.
+                    # Write interest is only requested by `_sync_selector` if
+                    # this send leaves unsent bytes in the buffer. Marginal
+                    # performance gains when handling multiple simultaneous
+                    # peer connections.
+                    conn_socket = self.peer_sockets.get(conn.ident)
+                    if conn_socket:
+                        self._on_writable(conn_socket, conn)
+            else:
                 self.connection_logger.debug(
-                    f"{conn} in CLOSING state and no more bytes to "
-                    f"send, closing socket")
-                self.close_connection_socket(
-                    conn, DISCONNECT_REASON_CLEAN_DISCONNECT)
-
-            elif (conn.state != PEER_CONNECTING and
-                  len(conn.write_buffer) > 0):
-                # new bytes queued by a peer; write directly into the relevant
-                # socket, instead of waiting for write readiness. Write
-                # interest is only requested by `_sync_selector` if this
-                # send leaves unsent bytes in the buffer. Marginal performance
-                # gains when handling multiple simultaneous peer connections.
-                conn_socket = self.peer_sockets.get(conn.ident)
-                if conn_socket:
-                    self._on_writable(conn_socket, conn)
-        else:
-            self.connection_logger.debug(
-                f"interrupt from peer connection {conn_id}, "
-                f"which has already gone away")
+                    f"interrupt from peer connection {conn_id}, "
+                    f"which has already gone away")
 
     def _on_accept(self, listen_socket: socket.socket | sctp.sctpsocket,
                    proto: int):
