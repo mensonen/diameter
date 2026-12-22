@@ -191,6 +191,30 @@ A node has several attributes that can be used or altered after its creation:
     and if any AVP is mising, the message will be rejected with an 
     `E_RESULT_CODE_DIAMETER_MISSING_AVP` error.
 
+`max_unfinished_cer_connections`
+:   The maximum amount of connections from unknown peers to permit staying
+    open, without having completed a CER/CEA procedure. The default value of
+    100 should be sufficient for any normal operations, but the value can be
+    increased, if the node is expected to handle more than 100 unknown peers at
+    the same time.
+
+`wait_answer_timeout`
+:   The absolute maximum time in seconds, that the node will wait for an
+    answer to arrive to a request. Answer messages arriving after this
+    timeout will never be routed to the correct peer and therefore also
+    not passed on to a waiting application. This should be aligned with the
+    `timeout` function argument in
+    [`Application.send_request`](diameter.node.application.Application.send_request)
+    and it should always be set to a higher value (as it is by default, at 60
+    seconds).
+
+`connection_accept_pause`
+:   Time in seconds to pause accepting new connections, in case the node
+    has ran out of file descriptors or memory. The default value of 1 second
+    should be sufficient in most cases, but it can be increased, if the node
+    is expected to run out of resources often and it should back off for a
+    longer period of time.
+
 `peers_logging`
 :   If enabled, will dump a JSON representation of each peer configuration and 
     their current connection status, at every `wakeup_interval` seconds. The 
@@ -287,6 +311,13 @@ A node has several attributes that can be used or altered after its creation:
     from the provided list. If the message cannot be routed, the function may also
     raise a [`NotRoutable`][diameter.node.node.NotRoutable] exception, which is 
     provided by the stack.
+
+`retransmit_queue_size`
+:   Sets the amount of transmitted answers rememebered after a message has been
+    sent. If a remote peer re-transmits a message and it is found in this queue,
+    the transmission will be rejected. The default value is 10240, which may be
+    too low in scenarios where fast peers keep retransmitting requests due to
+    a slow node (us) not responding in time.
 
 `statistics`
 :   Returns an instance of [`NodeStats`][diameter.node.node.NodeStats], which 

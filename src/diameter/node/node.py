@@ -175,7 +175,7 @@ class Node:
     TCP address at a time.
 
     The node can connect to multiple peers simultaneously; peers can be added
-    using [`Node.add_peer`][diameter.node.Node.add_peer]. Both TCP and SCTP
+    using [`Node.add_peer`][diameter.node.node.Node.add_peer]. Both TCP and SCTP
     transport modes are accepted and can be mixed at will. Peers can be flagged
     as persistent, in which case the Node will periodically attempt to
     reconnect, if a connection is lost.
@@ -189,8 +189,8 @@ class Node:
     diameter application that is expected to do the actual work. Applications
     can be created by subclassing either [diameter.node.application.Application][]
     or [diameter.node.application.ThreadingApplication][] and adding them to
-    this node using [add_application][diameter.node.Node.add_application]. If
-    a message is received that is intended for an application that does not
+    this node using [add_application][diameter.node.node.Node.add_application].
+    If a message is received that is intended for an application that does not
     exist, a diameter error is returned to the peer.
 
     Outgoing requests are routed based on realm and peer routing tables; if
@@ -324,7 +324,7 @@ class Node:
         self.statistics_history: deque[dict] = deque(maxlen=1440)
         """A list of node statistics snapshots, taken at one minute intervals
         and kept for 24 hours. Each snapshot is a dictionary representation of
-        a [NodeStats][diameter.node.NodeStats] instance."""
+        a [NodeStats][diameter.node.node.NodeStats] instance."""
         self.peers_logging: bool = False
         """If enabled, will dump a JSON representation of each peer
         configuration and their current connection status, at every
@@ -1595,7 +1595,7 @@ class Node:
         seconds.
 
         Closing the peer socket will automatically call
-        [`Node.remove_peer_connection`][diameter.node.Node.remove_peer_connection].
+        [`Node.remove_peer_connection`][diameter.node.node.Node.remove_peer_connection].
 
         Args:
             conn: An instance of a peer connection to disconnect
@@ -1778,7 +1778,8 @@ class Node:
         !!! Warning
             This method should not be called directly, unless it is absolutely
             certain that the peer socket is no longer connected. The safer way
-            is to use [`Node.close_connection_socket`][diameter.node.Node.close_connection_socket]
+            is to use
+            [`Node.close_connection_socket`][diameter.node.node.Node.close_connection_socket]
             instead, which will first close the socket and then remove the peer.
 
         Args:
