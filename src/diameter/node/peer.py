@@ -527,7 +527,10 @@ class PeerConnection:
 
     def demand_attention(self):
         """Signal parent node that data can be sent or read for this peer."""
-        os.write(self._interrupt_fileno, bytes.fromhex(self.ident))
+        try:
+            os.write(self._interrupt_fileno, bytes.fromhex(self.ident))
+        except BlockingIOError as e:
+            self.logger.debug(f"failed to signal parent node: {e}")
 
     def remove_out_bytes(self, sent_bytes: int):
         """Remove a given amount of bytes from outgoing buffer."""
