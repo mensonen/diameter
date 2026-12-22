@@ -13,6 +13,8 @@ from typing import Callable, TypeVar
 
 from ..message import constants
 from ..message import MessageHeader, Message, dump
+from ..message.avp import Avp
+from ..message.avp.errors import AvpInvalidLengthError
 from ._helpers import SecondSlotCounter, SequenceGenerator, StoppableThread
 
 
@@ -81,6 +83,9 @@ DISCONNECT_REASON_UNKNOWN = 0x40
 PEER_READY_STATES: tuple[int, ...] = (PEER_READY, PEER_READY_WAITING_DWA)
 _AnyMessageType = TypeVar("_AnyMessageType", bound=Message)
 _AnyAnswerType = TypeVar("_AnyAnswerType", bound=Message)
+_MsgHandlerType = Callable[["PeerConnection", Message], None]
+_EMsgHandlerType = Callable[
+    ["PeerConnection", Message, int, str, list[Avp] | None], None]
 
 
 class PeerLogAdapter(logging.LoggerAdapter):
@@ -266,6 +271,12 @@ class Peer:
     peer has not yet (ever) been disconnected, a connection attempt is made
     immediately.
     """
+    max_message_size: int = 262144
+    """The maximum acceptable size for a diameter message received through 
+    this peer's connection. Applies to both requests and answers. Requests that
+    exceed this size are automatically replied with a 
+    DIAMETER_INVALID_MESSAGE_LENGTH (5015) answer, while received answers 
+    exceeding the size raise an exception in the waiting application."""
     disconnect_reason: int | None = None
     """Reason for the peer having been disconnected. One of the 
     `PEER_DISCONNECT_REASON_*` constants, or `None` if the peer has not yet 
@@ -338,6 +349,10 @@ class PeerConnection:
 
         self.logger: logging.LoggerAdapter = PeerLogAdapter(
             logging.getLogger("diameter.peer"), extra={"peer": self})
+        # the default max message size is set rather unnecessarily large, at
+        # 0.5MB, just so that CEA/CER completes. The actual max size gets set
+        # by the peer config, as soon as the peer is known by the Node.
+        self.max_message_size: int = 524288
         self.msg_dump: MessageDumpLogAdapter = MessageDumpLogAdapter(
             logging.getLogger("diameter.peer.msg"), extra={"peer": self})
         self.write_lock: threading.Lock = threading.Lock()
@@ -364,9 +379,14 @@ class PeerConnection:
         self.ip: list[str] | str = peer_ip
         """The actual peer IP address(es) that the connection socket is 
         connected with."""
-        self.message_handler: Callable[[PeerConnection, _AnyMessageType], None] = lambda p, m: None
+        self.message_handler: _MsgHandlerType = lambda p, m: None
         """A callback function that will be called each time a diameter 
         message is received. This should always be `Node._receive_message`."""
+        self.error_message_handler: _EMsgHandlerType = lambda p, m, i, s, a: None
+        """A callback function that will be called each time a diameter 
+        message is received taht the peer connection cannot reliably parse,
+        but which still should be replied to. This should always be 
+        `Node._receive_error_message`."""
         self.node_name: str = ""
         """Configured node name. Is set for every known peer and should always 
         equal `host_identity`. If connections from unknown peers are accepted,
@@ -413,7 +433,17 @@ class PeerConnection:
                     f"ignoring")
                 return
 
-        self.message_handler(self, msg)
+        try:
+            self.message_handler(self, msg)
+        except Exception as e:
+            self.logger.warning(
+                f"failed to handle message with end-to-end ID "
+                f"{msg.header.end_to_end_identifier}: {repr(e)}")
+
+    def __dispatch_error_message(self, msg: _AnyMessageType, result_code: int,
+                                 error_message: str,
+                                 avps: list[Avp] | None = None):
+        self.error_message_handler(self, msg, result_code, error_message, avps)
 
     @property
     def is_receiver(self) -> bool:
@@ -497,7 +527,10 @@ class PeerConnection:
 
     def demand_attention(self):
         """Signal parent node that data can be sent or read for this peer."""
-        os.write(self._interrupt_fileno, bytes.fromhex(self.ident))
+        try:
+            os.write(self._interrupt_fileno, bytes.fromhex(self.ident))
+        except BlockingIOError as e:
+            self.logger.debug(f"failed to signal parent node: {e}")
 
     def remove_out_bytes(self, sent_bytes: int):
         """Remove a given amount of bytes from outgoing buffer."""
@@ -546,7 +579,8 @@ class PeerConnection:
                 new_buffer: bytes = self._read_buffer_queue.get(True, 5)
                 self.logger.debug(f"read {len(new_buffer)} bytes")
                 self._read_buffer += new_buffer
-                self.reset_last_read()
+                if self.state in PEER_READY_STATES:
+                    self.reset_last_read()
             except queue.Empty:
                 continue
 
@@ -564,15 +598,70 @@ class PeerConnection:
                     self.logger.debug(
                         f"expecting a message with command code "
                         f"{msg_header.command_code}, length {msg_header.length}")
+
+                    if msg_header.length < 20 or msg_header.length % 4 != 0:
+                        self.logger.error(
+                            f"received a message header with an invalid "
+                            f"header length {msg_header.length}, treating "
+                            f"stream as unframed, closing connection")
+                        self.close()
+                        return
+
                     if len(self._read_buffer) < msg_header.length:
                         self.logger.debug(
                             f"message incomplete (received "
                             f"{len(self._read_buffer)} bytes so far), waiting")
                         resume_waiting = True
                     else:
-                        message = Message.from_bytes(
-                            self._read_buffer[:msg_header.length])
-                        self.reset_last_message()
+                        if msg_header.length > self.max_message_size:
+                            if not msg_header.is_request:
+                                self.logger.error(
+                                    f"discarding an answer to request with an "
+                                    f"end-to-end ID "
+                                    f"{msg_header.end_to_end_identifier}, the "
+                                    f"message size {msg_header.length} "
+                                    f"exceeds the maximum allowed length of "
+                                    f"{self.max_message_size} bytes")
+                            # header only, so that the command-specific
+                            # class is used and its answer has AVP-backed
+                            # attributes such as `result_code`. For answers,
+                            # the node only uses the header to release the
+                            # waiting request; nothing is sent to the peer
+                            err_msg = Message.from_bytes(
+                                self._read_buffer[:msg_header.length_header])
+                            self.__dispatch_error_message(
+                                err_msg,
+                                constants.E_RESULT_CODE_DIAMETER_INVALID_MESSAGE_LENGTH,
+                                "The message length exceeds the maximum allowed")
+
+                        else:
+                            try:
+                                message = Message.from_bytes(
+                                    self._read_buffer[:msg_header.length])
+                            except AvpInvalidLengthError as e:
+                                self.logger.warning(
+                                    f"failed to decode message: {str(e)}")
+                                # this is not fully spec-compliant; if the
+                                # message had a session-ID, we're required to
+                                # echo it back, but it's lost as the raised
+                                # AvpInvalidLengthError has aborted the message
+                                # parsing and we can't parse it again without
+                                # raising another AvpInvalidLengthError.
+                                # Therefore we are just returning back an empty
+                                # message with failed AVPs set and a result code
+                                err_msg = Message.from_bytes(
+                                    self._read_buffer[:msg_header.length_header])
+                                self.__dispatch_error_message(
+                                    err_msg,
+                                    constants.E_RESULT_CODE_DIAMETER_INVALID_AVP_LENGTH,
+                                    str(e),
+                                    avps=[Avp.new(
+                                        constants.AVP_FAILED_AVP,
+                                        value=[e.failed_avp])
+                                    ]
+                                )
+
+                            self.reset_last_message()
                         self._read_buffer = self._read_buffer[msg_header.length:]
 
                 except Exception as e:
