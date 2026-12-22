@@ -8,7 +8,8 @@ nav = [
   { "About" = [
     { "About" = "index.md" },
     { "What's new" = [
-      { "Changes in 0.9" = "changelogs/changes_in_0.9.md" },
+      { "Changes in 0.10" = "changelogs/changes_in_0.10.md" },
+      { "Changes in 0.9" = "changelogs/changes_in_0.9.md" }
     ] },
   ] },
   { "Installation" = "setup.md" },
