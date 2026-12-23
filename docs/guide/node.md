@@ -21,7 +21,7 @@ flowing in both directions.
 
 ### Basic client usage
 
-A basic node that acts as a client is constructed with [`Node`][diameter.node.Node].
+A basic node that acts as a client is constructed with [`Node`][diameter.node.node.Node].
 
 ```python
 from diameter.node import Node
@@ -83,8 +83,8 @@ A [utility function][diameter.node.parse_diameter_uri] exists for parsing the
 "DiameterURI" syntax.
 
 After one or more peers have been configured, the node must be started with 
-[`start`][diameter.node.Node.start] and stopped with 
-[`stop`][diameter.node.Node.stop]. When started, the node will establish an 
+[`start`][diameter.node.node.Node.start] and stopped with 
+[`stop`][diameter.node.node.Node.stop]. When started, the node will establish an 
 outgoing connection with every configured peer and performs a CER/CEA message 
 exchange. When asked to stop, the node sends a DPR (Disconnect-Peer-Request) 
 towards every connected peer and ends its operations as soon as a 
@@ -191,6 +191,30 @@ A node has several attributes that can be used or altered after its creation:
     and if any AVP is mising, the message will be rejected with an 
     `E_RESULT_CODE_DIAMETER_MISSING_AVP` error.
 
+`max_unfinished_cer_connections`
+:   The maximum amount of connections from unknown peers to permit staying
+    open, without having completed a CER/CEA procedure. The default value of
+    100 should be sufficient for any normal operations, but the value can be
+    increased, if the node is expected to handle more than 100 unknown peers at
+    the same time.
+
+`wait_answer_timeout`
+:   The absolute maximum time in seconds, that the node will wait for an
+    answer to arrive to a request. Answer messages arriving after this
+    timeout will never be routed to the correct peer and therefore also
+    not passed on to a waiting application. This should be aligned with the
+    `timeout` function argument in
+    [`Application.send_request`](diameter.node.application.Application.send_request)
+    and it should always be set to a higher value (as it is by default, at 60
+    seconds).
+
+`connection_accept_pause`
+:   Time in seconds to pause accepting new connections, in case the node
+    has ran out of file descriptors or memory. The default value of 1 second
+    should be sufficient in most cases, but it can be increased, if the node
+    is expected to run out of resources often and it should back off for a
+    longer period of time.
+
 `peers_logging`
 :   If enabled, will dump a JSON representation of each peer configuration and 
     their current connection status, at every `wakeup_interval` seconds. The 
@@ -288,6 +312,13 @@ A node has several attributes that can be used or altered after its creation:
     raise a [`NotRoutable`][diameter.node.node.NotRoutable] exception, which is 
     provided by the stack.
 
+`retransmit_queue_size`
+:   Sets the amount of transmitted answers rememebered after a message has been
+    sent. If a remote peer re-transmits a message and it is found in this queue,
+    the transmission will be rejected. The default value is 10240, which may be
+    too low in scenarios where fast peers keep retransmitting requests due to
+    a slow node (us) not responding in time.
+
 `statistics`
 :   Returns an instance of [`NodeStats`][diameter.node.node.NodeStats], which 
     contains statistical values, cumulated over every configured peer, at the
@@ -309,7 +340,7 @@ one instance of `Peer` for each connection that it either makes, receives, will
 connect to, or will accept a connection from.
 
 An instance of a peer is returned every time 
-[`Node.add_peer`][diameter.node.Node.add_peer] is called:
+[`Node.add_peer`][diameter.node.node.Node.add_peer] is called:
 
 ```python
 from diameter.node import Node
@@ -424,7 +455,7 @@ after creation:
 
     Note that when working with [applications](application.md), the end-to-end 
     identifier will be set automatically for every outgoing request, when 
-    [`Node.route_request`][diameter.node.Node.route_request] is used.
+    [`Node.route_request`][diameter.node.node.Node.route_request] is used.
 
 `state`
 :   The current connection state. One of the `"PEER_*"` constants within 

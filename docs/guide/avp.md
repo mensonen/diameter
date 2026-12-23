@@ -24,13 +24,13 @@ in the dictionary, as long as the AVP code and its type is known.
 
 ## Reading an AVP
 
-Each AVP is an instance of [`Avp`][diameter.message.Avp] and consists of 
+Each AVP is an instance of [`Avp`][diameter.message.avp.avp.Avp] and consists of 
 attributes `code`, `is_mandatory`, `is_private`, `is_vendor`, `length`, 
 `vendor_id` and `value`. 
 
 Most commonly, AVPs are received as bytes from the network and can be converted
 into their Python types by using 
-[`Avp.from_bytes`][diameter.message.avp.Avp.from_bytes].
+[`Avp.from_bytes`][diameter.message.avp.avp.Avp.from_bytes].
 
 ```python
 from diameter.message import Avp
@@ -49,10 +49,10 @@ assert a.value == "32251@3gpp.org"
 ```
 
 When parsing, as long as the AVP is of a known type, an instance of a subclass 
-of [`Avp`][diameter.message.Avp] is returned. Each subclass represents a specific
+of [`Avp`][diameter.message.avp.Avp] is returned. Each subclass represents a specific
 AVP type; e.g. an "Integer32" AVP is represented by 
-[`AvpInteger32`][diameter.message.avp.AvpInteger32], a "Grouped" AVP is 
-[`AvpGrouped`][diameter.message.avp.AvpGrouped], etc.
+[`AvpInteger32`][diameter.message.avp.avp.AvpInteger32], a "Grouped" AVP is 
+[`AvpGrouped`][diameter.message.avp.avp.AvpGrouped], etc.
 
 The AVPs hold two attributes, `payload` and `value`. The payload is the actual
 encoded byte string, while value is the Python value that can be set and read.
@@ -78,21 +78,21 @@ The Diameter AVP base and derived data formats map to python classes as follows:
 
 | Diameter type    | Python class                                            |
 |------------------|---------------------------------------------------------|
-| Address          | [`AvpAddress`][diameter.message.avp.AvpAddress]         |
-| AvpEnumerated    | [`AvpInteger32`][diameter.message.avp.AvpInteger32]     |
-| DiameterIdentity | [`AvpOctetString`][diameter.message.avp.AvpOctetString] |
-| DiameterURI      | [`AvpUtf8String`][diameter.message.avp.AvpUtf8String]   |
-| Float32          | [`AvpFloat32`][diameter.message.avp.AvpFloat32]         |
-| Float64          | [`AvpFloat64`][diameter.message.avp.AvpFloat64]         |
-| Grouped          | [`AvpGrouped`][diameter.message.avp.AvpGrouped]         |
-| IPFilterRule     | [`AvpOctetString`][diameter.message.avp.AvpOctetString] |
-| Integer32        | [`AvpInteger32`][diameter.message.avp.AvpInteger32]     |
-| Integer64        | [`AvpInteger64`][diameter.message.avp.AvpInteger64]     |
-| OctetString      | [`AvpOctetString`][diameter.message.avp.AvpOctetString] |
-| Unsigned32       | [`AvpUnsigned32`][diameter.message.avp.AvpUnsigned32]   |
-| Unsigned64       | [`AvpUnsigned64`][diameter.message.avp.AvpUnsigned64]   |
-| UTF8String       | [`AvpUtf8String`][diameter.message.avp.AvpUtf8String]   |
-| Time             | [`AvpTime`][diameter.message.avp.AvpTime]               |
+| Address          | [`AvpAddress`][diameter.message.avp.avp.AvpAddress]         |
+| AvpEnumerated    | [`AvpInteger32`][diameter.message.avp.avp.AvpInteger32]     |
+| DiameterIdentity | [`AvpOctetString`][diameter.message.avp.avp.AvpOctetString] |
+| DiameterURI      | [`AvpUtf8String`][diameter.message.avp.avp.AvpUtf8String]   |
+| Float32          | [`AvpFloat32`][diameter.message.avp.avp.AvpFloat32]         |
+| Float64          | [`AvpFloat64`][diameter.message.avp.avp.AvpFloat64]         |
+| Grouped          | [`AvpGrouped`][diameter.message.avp.avp.AvpGrouped]         |
+| IPFilterRule     | [`AvpOctetString`][diameter.message.avp.avp.AvpOctetString] |
+| Integer32        | [`AvpInteger32`][diameter.message.avp.avp.AvpInteger32]     |
+| Integer64        | [`AvpInteger64`][diameter.message.avp.avp.AvpInteger64]     |
+| OctetString      | [`AvpOctetString`][diameter.message.avp.avp.AvpOctetString] |
+| Unsigned32       | [`AvpUnsigned32`][diameter.message.avp.avp.AvpUnsigned32]   |
+| Unsigned64       | [`AvpUnsigned64`][diameter.message.avp.avp.AvpUnsigned64]   |
+| UTF8String       | [`AvpUtf8String`][diameter.message.avp.avp.AvpUtf8String]   |
+| Time             | [`AvpTime`][diameter.message.avp.avp.AvpTime]               |
 
 For the "DiameterURI" type, helper method and class 
 [`parse_diameter_uri`][diameter.node.parse_diameter_uri] and 
@@ -102,7 +102,7 @@ diameter URI syntax and return a `NamedTuple` similar to Python's inbuilt
 
 ## Creating an AVP
 
-[`Avp.new`][diameter.message.Avp.new] class method is the expected way to 
+[`Avp.new`][diameter.message.avp.avp.Avp.new] class method is the expected way to 
 build new AVPs. It ensures that a correct type of AVP is returned, 
 i.e "Float32", "OctetString" etc. AVPs encode and decode their content
 automatically according to the RFC, when their `value` attribute is altered.
